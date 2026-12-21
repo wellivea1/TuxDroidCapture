@@ -40,14 +40,12 @@ Point your phone's rear camera at a desk project. Switch to the front camera for
 
 ## How it works
 
-```mermaid
-flowchart LR
-    A["Android phone"] -->|USB or Wireless ADB| B["TuxDroid Capture"]
-    B --> C["TuxDroid Camera"]
-    B --> D["TuxDroid Microphone"]
-    C --> E["Discord · OBS · Browsers"]
-    D --> E
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
+    <img src="docs/images/how-it-works-light.svg" alt="Android phone connects over USB or Wireless ADB to TuxDroid Capture, publishing TuxDroid Camera and TuxDroid Microphone for Discord, OBS, and browsers" width="980">
+  </picture>
+</p>
 
 | What you want to share | Source in TuxDroid Capture | Select in your Linux app |
 |---|---|---|
