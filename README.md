@@ -153,7 +153,7 @@ Technical documentation, build steps, and design specifications live in dedicate
 - [UI specification](docs/UI_SPEC.md) &amp; [UI layout template](docs/UI_TEMPLATE.md)
 - [Module ownership &amp; header contracts](IMPLEMENTATION_SPLIT.md)
 - [Vector branding options &amp; comparison sheet](docs/BRANDING.md)
-- [Third-party notices](THIRD_PARTY_NOTICES.md)
+- [License (GNU GPLv3)](LICENSE) &amp; [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 </details>
 
@@ -164,6 +164,8 @@ Technical documentation, build steps, and design specifications live in dedicate
     <a href="docs/TROUBLESHOOTING.md">Troubleshooting</a>
     ·
     <a href="docs/BUILDING.md">Build from source</a>
+    ·
+    <a href="LICENSE">GNU GPLv3</a>
     ·
     <a href="THIRD_PARTY_NOTICES.md">Third-party notices</a>
   </sub>

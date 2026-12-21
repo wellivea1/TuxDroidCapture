@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>io.github.wellivea1.TuxDroidCapture</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>Apache-2.0</project_license>
+  <project_license>GPL-3.0-or-later</project_license>
   <name>TuxDroid Capture</name>
   <summary>Stream Android camera, screen, and microphone to Linux PipeWire virtual devices</summary>
   <description>

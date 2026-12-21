@@ -1,5 +1,7 @@
 # Third-Party Notices
 
+TuxDroid Capture is licensed under the **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)).
+
 TuxDroid Capture integrates with or draws mathematical references from the following third-party components. Original upstream license terms remain intact for each component:
 
 - **scrcpy** (Apache-2.0): Android camera/display/microphone capture transport and upstream server base extended by `android-server/TdcPhysicalCameras.java`.

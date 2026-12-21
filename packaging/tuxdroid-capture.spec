@@ -2,7 +2,7 @@ Name:           tuxdroid-capture
 Version:        0.1.0~dev
 Release:        0
 Summary:        Native Linux Android camera, screen, and microphone virtual capture utility
-License:        Apache-2.0
+License:        GPL-3.0-or-later
 URL:            https://github.com/wellivea1/TuxDroidCapture
 Source0:        %{name}-%{version}.tar.xz
 
@@ -45,7 +45,7 @@ Audio/Source nodes, with optional v4l2loopback compatibility output.
 %meson_install
 
 %files
-%license THIRD_PARTY_NOTICES.md
+%license LICENSE THIRD_PARTY_NOTICES.md
 %{_bindir}/tuxdroid-capture
 %{_datadir}/tuxdroid-capture/
 %{_datadir}/applications/io.github.wellivea1.TuxDroidCapture.desktop
