@@ -33,4 +33,8 @@ bool tdc_slate_render(TdcSlateKind kind,
 void tdc_bgra_to_nv12_bt709(const uint8_t *bgra, uint32_t w, uint32_t h, uint8_t *nv12);
 void tdc_bgra_to_i420_bt709(const uint8_t *bgra, uint32_t w, uint32_t h, uint8_t *i420);
 
+/* Draws the pure-vector Tux Droid emblem centered at (cx, cy) with side length size. */
+struct _cairo;
+void tdc_slate_draw_brand_emblem(struct _cairo *cr, double cx, double cy, double size);
+
 #endif /* TDC_SLATE_H */

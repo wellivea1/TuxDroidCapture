@@ -2667,6 +2667,8 @@ TdcUiApp *tdc_ui_app_create(GtkApplication *gtk_app,
     app->window = GTK_APPLICATION_WINDOW(g_object_ref(window));
 
     gtk_window_set_title(GTK_WINDOW(window), "TuxDroid Capture");
+    gtk_window_set_icon_name(GTK_WINDOW(window),
+                             "io.github.wellivea1.TuxDroidCapture");
     gtk_window_set_default_size(GTK_WINDOW(window),
                                 shell->saved_width, shell->saved_height);
     gtk_window_set_resizable(GTK_WINDOW(window), TRUE);

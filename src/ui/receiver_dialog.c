@@ -779,6 +779,7 @@ void tdc_ui_receiver_dialog_present(TdcUiApp *app,
         int dlg_h = parent_h > 440 ? MIN(640, parent_h - 48) : 492;
 
         gtk_window_set_title(window, "Test input");
+        gtk_window_set_icon_name(window, "io.github.wellivea1.TuxDroidCapture");
         gtk_window_set_transient_for(window, GTK_WINDOW(app->window));
         gtk_window_set_destroy_with_parent(window, TRUE);
         gtk_window_set_modal(window, FALSE);

@@ -1,5 +1,7 @@
 #include "ui_internal.h"
+#include "slate.h"
 
+#include <cairo.h>
 #include <glib-unix.h>
 #include <limits.h>
 #include <math.h>
@@ -1413,9 +1415,29 @@ static GtkWidget *build_hud(TdcUiPreview *preview)
     return hud;
 }
 
+static void draw_brand_emblem(GtkDrawingArea *area,
+                              cairo_t *cr,
+                              int width,
+                              int height,
+                              gpointer user_data)
+{
+    double side;
+
+    (void)area;
+    (void)user_data;
+
+    side = (double)(width < height ? width : height) - 2.0;
+    if (side <= 0.0) {
+        return;
+    }
+
+    tdc_slate_draw_brand_emblem(cr, (double)width * 0.5, (double)height * 0.5, side);
+}
+
 static GtkWidget *build_placeholder(TdcUiPreview *preview)
 {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *brand = gtk_drawing_area_new();
     GtkWidget *title = gtk_label_new("Output preview");
     GtkWidget *description =
         gtk_label_new("Choose a device and start capture.");
@@ -1427,6 +1449,19 @@ static GtkWidget *build_placeholder(TdcUiPreview *preview)
     preview->title = GTK_LABEL(title);
     preview->description = GTK_LABEL(description);
     preview->failure_actions = actions;
+
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(brand), 60);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(brand), 60);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(brand),
+                                   draw_brand_emblem, NULL, NULL);
+    gtk_widget_add_css_class(brand, "td-preview-brand");
+    gtk_widget_set_halign(brand, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(brand, GTK_ALIGN_CENTER);
+    gtk_widget_set_can_target(brand, FALSE);
+    gtk_accessible_update_state(GTK_ACCESSIBLE(brand),
+                                GTK_ACCESSIBLE_STATE_HIDDEN,
+                                TRUE,
+                                -1);
 
     gtk_widget_add_css_class(box, "td-preview-placeholder");
     gtk_widget_add_css_class(title, "td-preview-title");
@@ -1448,6 +1483,7 @@ static GtkWidget *build_placeholder(TdcUiPreview *preview)
     gtk_box_append(GTK_BOX(actions), retry);
     gtk_box_append(GTK_BOX(actions), diagnostics);
 
+    gtk_box_append(GTK_BOX(box), brand);
     gtk_box_append(GTK_BOX(box), title);
     gtk_box_append(GTK_BOX(box), description);
     gtk_box_append(GTK_BOX(box), actions);

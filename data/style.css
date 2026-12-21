@@ -886,6 +886,11 @@ popover button.td-compact {
     padding: 12px;
 }
 
+.td-root .td-preview-brand {
+    margin-bottom: 4px;
+    opacity: 0.92;
+}
+
 .td-root .td-preview-title {
     font-size: 1.05rem;
     font-weight: 600;

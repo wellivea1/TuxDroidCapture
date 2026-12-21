@@ -15,5 +15,9 @@
   </description>
   <launchable type="desktop-id">io.github.wellivea1.TuxDroidCapture.desktop</launchable>
   <url type="homepage">https://github.com/wellivea1/TuxDroidCapture</url>
+  <branding>
+    <color type="primary" scheme_preference="light">#F3F3F3</color>
+    <color type="primary" scheme_preference="dark">#191B1E</color>
+  </branding>
   <content_rating type="oars-1.1" />
 </component>

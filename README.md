@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/branding/c-patchbay/banner-dark.svg">
-    <img src="docs/branding/c-patchbay/banner-light.svg" alt="TuxDroid Capture" width="1200">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/branding/b-tux-droid/banner-dark.svg">
+    <img src="docs/branding/b-tux-droid/banner-light.svg" alt="TuxDroid Capture" width="1200">
   </picture>
 </h1>
 

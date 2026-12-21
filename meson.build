@@ -226,7 +226,7 @@ if gtk4_dep.found() and have_ffmpeg and pipewire_dep.found() and avahi_dep.found
     'src/ui/settings_page.c',
     'src/ui/diagnostics_page.c',
     'src/ui/receiver_dialog.c',
-    include_directories: [inc, include_directories('src/ui')],
+    include_directories: [inc, include_directories('src/ui'), include_directories('src/render')],
     dependencies: [gtk4_dep, glib_dep, gio_dep, cairo_dep, m_dep],
     link_with: [tdc_core_lib, tdc_output_lib, tdc_render_lib, tdc_platform_lib],
   )
@@ -256,6 +256,12 @@ if gtk4_dep.found() and have_ffmpeg and pipewire_dep.found() and avahi_dep.found
   )
   install_data('data/io.github.wellivea1.TuxDroidCapture.metainfo.xml',
     install_dir: get_option('datadir') / 'metainfo',
+  )
+  install_data('data/icons/hicolor/scalable/apps/io.github.wellivea1.TuxDroidCapture.svg',
+    install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'apps',
+  )
+  install_data('data/icons/hicolor/symbolic/apps/io.github.wellivea1.TuxDroidCapture-symbolic.svg',
+    install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'symbolic' / 'apps',
   )
 endif
 

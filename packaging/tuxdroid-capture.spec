@@ -50,6 +50,8 @@ Audio/Source nodes, with optional v4l2loopback compatibility output.
 %{_datadir}/tuxdroid-capture/
 %{_datadir}/applications/io.github.wellivea1.TuxDroidCapture.desktop
 %{_datadir}/metainfo/io.github.wellivea1.TuxDroidCapture.metainfo.xml
+%{_datadir}/icons/hicolor/scalable/apps/io.github.wellivea1.TuxDroidCapture.svg
+%{_datadir}/icons/hicolor/symbolic/apps/io.github.wellivea1.TuxDroidCapture-symbolic.svg
 
 %changelog
 * Mon Dec 21 2026 Anthony <wellivea1@users.noreply.github.com> - 0.1.0~dev-0

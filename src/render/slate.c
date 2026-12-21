@@ -3,9 +3,143 @@
 #include "tdc/protocol.h"
 
 #include <cairo.h>
+#include <math.h>
 #include <pango/pangocairo.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static void draw_rounded_rect(cairo_t *cr, double x, double y, double w, double h, double r) {
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r, r, -M_PI * 0.5, 0.0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0.0, M_PI * 0.5);
+    cairo_arc(cr, x + r, y + h - r, r, M_PI * 0.5, M_PI);
+    cairo_arc(cr, x + r, y + r, r, M_PI, M_PI * 1.5);
+    cairo_close_path(cr);
+}
+
+/* Draw the Option B (Tux Droid) pure-vector emblem in Cairo on a 128x128 local grid. */
+void tdc_slate_draw_brand_emblem(cairo_t *cr, double cx, double cy, double size) {
+    const double s = size / 128.0;
+    const double base_angle = 15.0 * (M_PI / 180.0);
+    const double r_outer = 19.5;
+    const double r_inner = 6.2;
+    const double half_g = 1.1;
+
+    cairo_save(cr);
+    cairo_translate(cr, cx - size * 0.5, cy - size * 0.5);
+    cairo_scale(cr, s, s);
+
+    /* Subtle dark badge tile so the emblem lifts gently off #191B1E slate */
+    draw_rounded_rect(cr, 0.0, 0.0, 128.0, 128.0, 26.0);
+    cairo_set_source_rgb(cr, 34.0 / 255.0, 38.0 / 255.0, 44.0 / 255.0);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgb(cr, 56.0 / 255.0, 62.0 / 255.0, 72.0 / 255.0);
+    cairo_set_line_width(cr, 1.5);
+    cairo_stroke(cr);
+
+    /* Android emerald antennae */
+    cairo_set_source_rgb(cr, 61.0 / 255.0, 220.0 / 255.0, 132.0 / 255.0);
+    cairo_set_line_width(cr, 5.6);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_move_to(cr, 46.5, 30.0);
+    cairo_line_to(cr, 37.5, 14.5);
+    cairo_move_to(cr, 81.5, 30.0);
+    cairo_line_to(cr, 90.5, 14.5);
+    cairo_stroke(cr);
+
+    /* Android emerald dome cap */
+    cairo_new_path(cr);
+    cairo_arc(cr, 64.0, 53.0, 36.0, M_PI, 2.0 * M_PI);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+
+    /* Symmetric penguin body & wings */
+    cairo_new_path(cr);
+    cairo_move_to(cr, 28.0, 58.0);
+    cairo_curve_to(cr, 19.0, 69.0, 14.0, 84.0, 15.0, 95.0);
+    cairo_curve_to(cr, 16.0, 101.0, 22.0, 103.0, 27.0, 97.0);
+    cairo_line_to(cr, 33.0, 90.0);
+    cairo_curve_to(cr, 35.0, 101.0, 38.0, 109.0, 42.0, 114.0);
+    cairo_line_to(cr, 86.0, 114.0);
+    cairo_curve_to(cr, 90.0, 109.0, 93.0, 101.0, 95.0, 90.0);
+    cairo_line_to(cr, 101.0, 97.0);
+    cairo_curve_to(cr, 106.0, 103.0, 112.0, 101.0, 113.0, 95.0);
+    cairo_curve_to(cr, 114.0, 84.0, 109.0, 69.0, 100.0, 58.0);
+    cairo_close_path(cr);
+    cairo_set_source_rgb(cr, 38.0 / 255.0, 43.0 / 255.0, 50.0 / 255.0);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgb(cr, 232.0 / 255.0, 234.0 / 255.0, 237.0 / 255.0);
+    cairo_set_line_width(cr, 3.2);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_stroke(cr);
+
+    /* Uninterrupted white tuxedo chest */
+    cairo_new_path(cr);
+    cairo_move_to(cr, 41.0, 115.6);
+    cairo_curve_to(cr, 39.0, 94.0, 46.0, 76.0, 64.0, 76.0);
+    cairo_curve_to(cr, 82.0, 76.0, 89.0, 94.0, 87.0, 115.6);
+    cairo_close_path(cr);
+    cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+    cairo_fill(cr);
+
+    /* Geometric amber beak */
+    cairo_new_path(cr);
+    cairo_move_to(cr, 55.0, 83.0);
+    cairo_line_to(cr, 73.0, 83.0);
+    cairo_line_to(cr, 64.0, 94.0);
+    cairo_close_path(cr);
+    cairo_set_source_rgb(cr, 244.0 / 255.0, 189.0 / 255.0, 89.0 / 255.0);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgb(cr, 25.0 / 255.0, 27.0 / 255.0, 30.0 / 255.0);
+    cairo_set_line_width(cr, 2.4);
+    cairo_stroke(cr);
+
+    /* Central dark aperture housing */
+    cairo_new_path(cr);
+    cairo_arc(cr, 64.0, 59.0, 23.5, 0.0, 2.0 * M_PI);
+    cairo_set_source_rgb(cr, 25.0 / 255.0, 27.0 / 255.0, 30.0 / 255.0);
+    cairo_fill(cr);
+
+    /* Six rotationally symmetric sky-blue aperture blades */
+    cairo_set_source_rgb(cr, 115.0 / 255.0, 183.0 / 255.0, 255.0 / 255.0);
+    for (int k = 0; k < 6; ++k) {
+        double a1 = base_angle + (double)k * (M_PI / 3.0);
+        double a2 = base_angle + (double)(k + 1) * (M_PI / 3.0);
+        double n1x = cos(a1), n1y = sin(a1);
+        double n2x = cos(a2), n2y = sin(a2);
+        double d1 = r_inner + half_g;
+        double d2 = r_inner - half_g;
+        double det = n1x * n2y - n1y * n2x;
+        double vx = (d1 * n2y - d2 * n1y) / det;
+        double vy = (n1x * d2 - n2x * d1) / det;
+        double t1 = -sqrt(fmax(r_outer * r_outer - d1 * d1, 0.0));
+        double t2 = -sqrt(fmax(r_outer * r_outer - d2 * d2, 0.0));
+        double p1x = d1 * n1x + t1 * (-n1y);
+        double p1y = d1 * n1y + t1 * (n1x);
+        double p2x = d2 * n2x + t2 * (-n2y);
+        double p2y = d2 * n2y + t2 * (n2x);
+        double ang1 = atan2(p1y, p1x);
+        double ang2 = atan2(p2y, p2x);
+        double delta = fmod(ang2 - ang1 + 2.0 * M_PI, 2.0 * M_PI);
+
+        cairo_new_path(cr);
+        cairo_move_to(cr, 64.0 + vx, 59.0 + vy);
+        cairo_line_to(cr, 64.0 + p1x, 59.0 + p1y);
+        if (delta < M_PI) {
+            cairo_arc(cr, 64.0, 59.0, r_outer, ang1, ang2);
+        } else {
+            cairo_arc_negative(cr, 64.0, 59.0, r_outer, ang1, ang2);
+        }
+        cairo_close_path(cr);
+        cairo_fill(cr);
+    }
+
+    cairo_restore(cr);
+}
 
 static uint8_t clamp_u8(int v) {
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
@@ -158,17 +292,24 @@ bool tdc_slate_render(TdcSlateKind kind,
     int sw = 0, sh = 0;
     pango_layout_get_pixel_size(sub_layout, &sw, &sh);
 
+    double icon_size = (double)height * 0.22;
+    if (icon_size < 40.0) icon_size = 40.0;
+    if (icon_size > 160.0) icon_size = 160.0;
+    double icon_gap = title_px * 0.75;
     double gap = title_px * 0.45;
-    double total_h = (double)th + gap + (double)sh;
+    double total_h = icon_size + icon_gap + (double)th + gap + (double)sh;
     double top_y = ((double)height - total_h) * 0.5;
     double left_x = ((double)width * 0.075);
 
+    tdc_slate_draw_brand_emblem(cr, (double)width * 0.5, top_y + icon_size * 0.5, icon_size);
+
+    double text_y = top_y + icon_size + icon_gap;
     cairo_set_source_rgb(cr, 232.0 / 255.0, 234.0 / 255.0, 237.0 / 255.0);
-    cairo_move_to(cr, left_x, top_y);
+    cairo_move_to(cr, left_x, text_y);
     pango_cairo_show_layout(cr, layout);
 
     cairo_set_source_rgb(cr, 158.0 / 255.0, 166.0 / 255.0, 176.0 / 255.0);
-    cairo_move_to(cr, left_x, top_y + (double)th + gap);
+    cairo_move_to(cr, left_x, text_y + (double)th + gap);
     pango_cairo_show_layout(cr, sub_layout);
 
     cairo_surface_flush(surface);

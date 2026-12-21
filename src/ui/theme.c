@@ -32,6 +32,73 @@ typedef struct ThemeRead {
     guint64 revision;
 } ThemeRead;
 
+#define TDC_APP_ICON_NAME "io.github.wellivea1.TuxDroidCapture"
+
+static void add_icon_dir_if_present(GtkIconTheme *icon_theme, const char *dir)
+{
+    if (icon_theme == NULL || dir == NULL || dir[0] == '\0') {
+        return;
+    }
+
+    if (!g_file_test(dir, G_FILE_TEST_IS_DIR)) {
+        return;
+    }
+
+    char **existing = gtk_icon_theme_get_search_path(icon_theme);
+    bool already = false;
+
+    if (existing != NULL) {
+        for (size_t i = 0u; existing[i] != NULL; ++i) {
+            if (g_strcmp0(existing[i], dir) == 0) {
+                already = true;
+                break;
+            }
+        }
+        g_strfreev(existing);
+    }
+
+    if (!already) {
+        gtk_icon_theme_add_search_path(icon_theme, dir);
+    }
+}
+
+static void register_app_icon_theme(GdkDisplay *display)
+{
+    GtkIconTheme *icon_theme;
+    char *exe_path;
+
+    if (display == NULL) {
+        return;
+    }
+
+    icon_theme = gtk_icon_theme_get_for_display(display);
+    if (icon_theme == NULL) {
+        return;
+    }
+
+    exe_path = g_file_read_link("/proc/self/exe", NULL);
+    if (exe_path != NULL) {
+        char *exe_dir = g_path_get_dirname(exe_path);
+        static const char *const rel_dirs[] = {
+            "../../data/icons",
+            "../data/icons",
+            "../share/icons",
+        };
+
+        for (size_t i = 0u; i < G_N_ELEMENTS(rel_dirs); ++i) {
+            char *candidate = g_build_filename(exe_dir, rel_dirs[i], NULL);
+            add_icon_dir_if_present(icon_theme, candidate);
+            g_free(candidate);
+        }
+
+        g_free(exe_dir);
+        g_free(exe_path);
+    }
+
+    add_icon_dir_if_present(icon_theme, "data/icons");
+    gtk_window_set_default_icon_name(TDC_APP_ICON_NAME);
+}
+
 static void on_css_parsing_error(GtkCssProvider *provider,
                                  GtkCssSection *section,
                                  const GError *error,
@@ -478,6 +545,8 @@ void tdc_ui_theme_init(TdcUiApp *app, const char *css_path)
     theme->provider = gtk_css_provider_new();
 
     app->theme = theme;
+
+    register_app_icon_theme(theme->display);
 
     g_signal_connect(theme->provider, "parsing-error",
                      G_CALLBACK(on_css_parsing_error), NULL);
