@@ -1,30 +1,172 @@
-# TuxDroid Capture
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/branding/c-patchbay/banner-dark.svg">
+    <img src="docs/branding/c-patchbay/banner-light.svg" alt="TuxDroid Capture" width="1200">
+  </picture>
+</h1>
 
-Native GNU/Linux utility for streaming an Android phone's camera, screen, and microphone over USB or wireless ADB into Linux **PipeWire** virtual camera (`tuxdroid.camera`) and microphone (`tuxdroid.microphone`) sources, with optional `v4l2loopback` compatibility output.
+<p align="center">
+  <strong>Your Android camera, screen, and microphone — right in your Linux input menu.</strong>
+</p>
 
-## Key Design Principles
-- **PipeWire-first virtual devices:** Publishes `Video/Source` (`TuxDroid Camera`) and 48 kHz stereo `Audio/Source` (`TuxDroid Microphone`) with `SPA_DATA_MemFd` baseline interoperability and hardware GPU acceleration (Vulkan + EGL/GLES fallback).
-- **Zero-leak RT privacy gates:** Stopping capture immediately revokes publication eligibility, clears the preview mailbox to black, switches virtual camera output to a neutral pre-rendered slate, and gates virtual microphone output to digital silence inside the RT callback with zero speech tail.
-- **Unified wireless discovery & QR pairing:** Correlates Avahi and ADB mDNS advertisements into unified nearby phone cards with one-click Connect, inline 6-digit Pair & Connect, and QR pairing—never writing credentials to CLI arguments, logs, or config files.
-- **Clean architecture & separation:** Strict C17 contract headers (`include/tdc/`), deterministic main-context state reducer (`src/core/`), flat utilitarian GTK4 UI (`src/ui/`, `data/style.css`), and isolated Linux OS/media/output subsystems (`src/platform/`, `src/device/`, `src/media/`, `src/render/`, `src/output/`).
+<p align="center">
+  <a href="docs/QUICKSTART.md"><strong>Get started</strong></a>
+  ·
+  <a href="docs/CONTROLS.md">Controls &amp; shortcuts</a>
+  ·
+  <a href="docs/COMPATIBILITY.md">PipeWire &amp; V4L2</a>
+  ·
+  <a href="docs/TROUBLESHOOTING.md">Troubleshooting</a>
+  ·
+  <a href="docs/BRANDING.md">Branding options</a>
+</p>
 
-## Build & Test (openSUSE Tumbleweed)
+---
 
-```bash
-# 1. Build TuxDroid Capture + SPIR-V shaders and run full test suite
-meson setup build/meson
-ninja -C build/meson
-meson test -C build/meson --print-errorlogs
+Point your phone's rear camera at a desk project. Switch to the front camera for a video call. Share your phone screen to walk someone through a mobile app.
 
-# 2. Fetch pinned upstream scrcpy v5.1 + Android API 37 build tools and build
-#    managed scrcpy-tdc client + scrcpy-server-tdc (TDC physical camera API 1)
-./scripts/fetch-upstream-tools.sh
+**TuxDroid Capture** is a native Linux desktop app that turns your Android phone into a standard **TuxDroid Camera** and **TuxDroid Microphone** through PipeWire—ready for Discord, OBS Studio, browsers, and conferencing apps with no cloud accounts or external virtual cables.
 
-# 3. Launch TuxDroid Capture
-./build/meson/tuxdroid-capture
+<p align="center">
+  <a href="docs/images/app-capture-dark.png">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/images/app-capture-dark.png">
+      <img src="docs/images/app-capture-light.png" alt="TuxDroid Capture window showing output preview, source controls, and PipeWire outputs" width="980">
+    </picture>
+  </a>
+  <br>
+  <sub>Native GTK4 interface in dark and light appearance.</sub>
+</p>
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["Android phone"] -->|USB or Wireless ADB| B["TuxDroid Capture"]
+    B --> C["TuxDroid Camera"]
+    B --> D["TuxDroid Microphone"]
+    C --> E["Discord · OBS · Browsers"]
+    D --> E
 ```
 
-## Documentation
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Full GNU/Linux architecture, pipeline, threading, and phasing plan.
-- [docs/UI_SPEC.md](docs/UI_SPEC.md) — Native GTK4 UI/UX design specification and invariant matrix.
-- [IMPLEMENTATION_SPLIT.md](IMPLEMENTATION_SPLIT.md) — Module ownership and frozen C17 header contracts.
+| What you want to share | Source in TuxDroid Capture | Select in your Linux app |
+|---|---|---|
+| A face, a room, or an overhead shot | **Camera** *(rear, front, or specific lens)* | **TuxDroid Camera** |
+| What's happening on your phone | **Screen** | **TuxDroid Camera** |
+| Your voice in 48 kHz stereo | **Phone microphone** | **TuxDroid Microphone** |
+
+> [!TIP]
+> Checking your framing or audio before joining a call? Click **Test input** in the bottom **Outputs** bar to verify **TuxDroid Camera** and **TuxDroid Microphone** locally inside the app.
+
+## Connect in seconds
+
+| USB | Wireless |
+|---|---|
+| Plug in your phone and approve USB debugging. | Keep your phone and PC on the same local network. |
+| A single authorized phone is pre-selected automatically. | Nearby phones appear automatically in **Devices**. |
+| Capture only begins when you click **Start Capture**. | **Connect** in one click, enter a **6-digit code**, or **Pair with QR**. |
+
+**[Follow the quickstart guide →](docs/QUICKSTART.md)** — USB debugging, QR & wireless pairing, and selecting TuxDroid in Discord, OBS, and browsers.
+
+## Make the shot yours
+
+Adjust your framing and image quality live without dropping your call:
+
+| Control | What you can do live |
+|---|---|
+| **Zoom & pan** | Scroll `1.0×`–`8.0×` toward the cursor and drag to reposition; double-click to reset |
+| **Rotate & mirror** | Turn `0°` / `90°` / `180°` / `270°` and flip horizontally or vertically |
+| **Framing** | Switch between **Fit**, **Fill**, and **Stretch** |
+| **Pacing** | Choose **Smooth** for steady video calls or **Minimum latency** for live screen demos |
+| **Hide preview** | Reclaim window space while your virtual camera keeps streaming |
+| **Appearance** | Follow your **System** theme or choose **Light** or **Dark** |
+
+<details>
+<summary><strong>Live scaling filters</strong></summary>
+
+<br>
+
+Switch between four scaling filters on the fly:
+
+- **EWA Lanczos Sharp** *(default)* — crisp camera feeds and fine detail
+- **Lanczos 3** — clean detail under heavier downscaling
+- **Bilinear** — smooth, lightweight scaling
+- **Nearest** — razor-sharp pixels for retro games and UI captures
+
+[Explore all live controls and settings →](docs/CONTROLS.md)
+
+</details>
+
+## Stay in control
+
+- **Mute** gates **TuxDroid Microphone** to digital silence immediately.
+- **Stop** clears the preview and replaces **TuxDroid Camera** with a neutral stopped slate.
+- **Private & local:** No account, telemetry, or background recording; wireless pairing codes are never saved to disk or logs.
+
+> [!IMPORTANT]
+> Hiding the preview saves screen space while capture continues. Use **Stop** whenever you finish sharing.
+
+## At your fingertips
+
+| Shortcut | Action |
+|---|---|
+| <kbd>Ctrl</kbd>+<kbd>M</kbd> | Toggle microphone mute |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> | Show or hide the preview |
+| <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | Stop or restart active capture |
+| <kbd>F5</kbd> | Refresh connected &amp; nearby devices |
+| <kbd>F1</kbd> | Show keyboard shortcuts |
+
+<details>
+<summary><strong>Navigation &amp; preview shortcuts</strong></summary>
+
+<br>
+
+| Shortcut | Action |
+|---|---|
+| <kbd>Ctrl</kbd>+<kbd>1</kbd>–<kbd>4</kbd> or <kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>4</kbd> | Switch pages (**Capture**, **Devices**, **Settings**, **Diagnostics**) |
+| <kbd>Alt</kbd>+<kbd>D</kbd> / <kbd>Alt</kbd>+<kbd>V</kbd> / <kbd>Alt</kbd>+<kbd>A</kbd> | Jump to **Device**, **Video**, or **Audio** controls |
+| <kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | Zoom preview in, zoom out, or reset to `100%` |
+| <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Pan zoomed preview |
+
+[Full controls &amp; shortcuts reference →](docs/CONTROLS.md)
+
+</details>
+
+## Guides & help
+
+| I want to… | Read |
+|---|---|
+| Set up my phone over USB or Wireless QR | [Quickstart guide](docs/QUICKSTART.md) |
+| Fine-tune zoom, scaling, audio, and shortcuts | [Controls &amp; shortcuts](docs/CONTROLS.md) |
+| Use PipeWire, Flatpak portals, or legacy V4L2 apps (`v4l2loopback`) | [Compatibility guide](docs/COMPATIBILITY.md) |
+| Fix a missing device, audio issue, or check **Diagnostics** | [Troubleshooting](docs/TROUBLESHOOTING.md) |
+
+---
+
+<details>
+<summary><strong>For developers: building, architecture &amp; visual identity</strong></summary>
+
+<br>
+
+Technical documentation, build steps, and design specifications live in dedicated guides:
+
+- [Building, testing &amp; openSUSE packaging](docs/BUILDING.md)
+- [System architecture](ARCHITECTURE.md)
+- [UI specification](docs/UI_SPEC.md) &amp; [UI layout template](docs/UI_TEMPLATE.md)
+- [Module ownership &amp; header contracts](IMPLEMENTATION_SPLIT.md)
+- [Vector branding options &amp; comparison sheet](docs/BRANDING.md)
+- [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+</details>
+
+<p align="center">
+  <sub>
+    <a href="docs/QUICKSTART.md">Quickstart</a>
+    ·
+    <a href="docs/TROUBLESHOOTING.md">Troubleshooting</a>
+    ·
+    <a href="docs/BUILDING.md">Build from source</a>
+    ·
+    <a href="THIRD_PARTY_NOTICES.md">Third-party notices</a>
+  </sub>
+</p>

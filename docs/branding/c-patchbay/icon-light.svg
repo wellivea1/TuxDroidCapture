@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="patchbay-light-title" aria-describedby="patchbay-light-desc">
+  <title id="patchbay-light-title">TuxDroid Capture — Patchbay Light</title>
+  <desc id="patchbay-light-desc">A cobalt-blue signal path branches toward rectangular video and circular audio terminals on an off-white application tile.</desc>
+  <rect width="128" height="128" rx="26" fill="#D5D8DC"/>
+  <rect x="1" y="1" width="126" height="126" rx="25" fill="#F3F3F3"/>
+  <path fill="#005FB8"
+        d="M18 57
+           H32
+           C44 57 40 34 62 34
+           H74
+           V48
+           H62
+           C55 48 56 56 48 64
+           C56 72 55 80 62 80
+           H74
+           V94
+           H62
+           C40 94 44 71 32 71
+           H18
+           Z"/>
+  <g fill="#191B1E">
+    <rect x="80" y="29" width="30" height="24" rx="2"/>
+    <circle cx="95" cy="87" r="15"/>
+  </g>
+</svg>

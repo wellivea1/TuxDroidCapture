@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" color="#202020" fill="currentColor" role="img" aria-labelledby="studio-symbolic-title" aria-describedby="studio-symbolic-desc">
+  <title id="studio-symbolic-title">TuxDroid Capture</title>
+  <desc id="studio-symbolic-desc">A geometric D with a transparent T-shaped cutout and a detached recording tally bar.</desc>
+  <rect x="2" y="1" width="6" height="1"/>
+  <path fill-rule="evenodd"
+        d="M2 3
+           H9
+           A6 6 0 0 1 9 15
+           H2
+           Z
+           M5 6
+           H11
+           V8
+           H9
+           V12
+           H7
+           V8
+           H5
+           Z"/>
+</svg>

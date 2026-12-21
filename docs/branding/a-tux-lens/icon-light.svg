@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="tux-lens-light-title" aria-describedby="tux-lens-light-desc">
+  <title id="tux-lens-light-title">TuxDroid Capture — Tux Lens Light</title>
+  <desc id="tux-lens-light-desc">A geometric penguin profile inside a smartphone frame whose camera-lens eye projects a cobalt capture beam above an amber beak.</desc>
+  <rect width="128" height="128" rx="26" fill="#D5D8DC"/>
+  <rect x="1" y="1" width="126" height="126" rx="25" fill="#F3F3F3"/>
+  <defs>
+    <clipPath id="a-scr-light">
+      <rect x="23" y="23" width="48" height="82" rx="6"/>
+    </clipPath>
+  </defs>
+  <!-- Phone screen backdrop -->
+  <rect x="23" y="23" width="48" height="82" rx="6" fill="#DDE3EB"/>
+  <!-- Geometric Tux penguin profile clipped cleanly to screen -->
+  <g clip-path="url(#a-scr-light)">
+    <path fill="#1C2026" d="M 18 110 L 18 58 C 18 35 33 27 49 27 C 64 27 72 38 72 52 C 72 64 67 71 73 84 C 76 92 77 101 77 110 Z"/>
+    <path fill="#FFFFFF" d="M 35 110 C 37 96 36 85 30 74 C 24 63 26 45 38 38 C 48 32 62 37 64 51 C 65 62 59 69 65 81 C 69 90 71 100 71 110 Z"/>
+  </g>
+  <!-- Sleek smartphone bezel -->
+  <path fill="#48505B" fill-rule="evenodd" d="M 29 13 H 65 Q 76 13 76 24 V 104 Q 76 115 65 115 H 29 Q 18 115 18 104 V 24 Q 18 13 29 13 Z M 29 23 Q 23 23 23 29 V 99 Q 23 105 29 105 H 65 Q 71 105 71 99 V 29 Q 71 23 65 23 Z"/>
+  <rect x="41" y="17" width="12" height="2.4" rx="1.2" fill="#F3F3F3"/>
+  <rect x="40" y="109" width="14" height="2.4" rx="1.2" fill="#F3F3F3"/>
+  <!-- Crisp projection beam (behind lens, clean 4px+ clearance above beak) -->
+  <path fill="#005FB8" d="M 52 44 L 107 28 Q 112 27 112 32.5 V 67.5 Q 112 73 107 72 L 52 60 Z"/>
+  <path fill="#1688F0" d="M 52 44 L 107 28 Q 112 27 112 32.5 V 46 L 52 51 Z"/>
+  <!-- Compact Swiss amber beak firmly anchored to penguin face -->
+  <path fill="#DF9000" d="M 63 71.5 L 93 79.5 L 63 84.5 Z"/>
+  <!-- Bold 3-ring camera lens eye with clean single catchlight -->
+  <circle cx="51" cy="52" r="15.5" fill="#1C2026"/>
+  <circle cx="51" cy="52" r="11.5" fill="#1688F0"/>
+  <circle cx="51" cy="52" r="7.5" fill="#00468A"/>
+  <circle cx="51" cy="52" r="4.0" fill="#13161A"/>
+  <circle cx="47.8" cy="48.8" r="2.4" fill="#FFFFFF"/>
+</svg>

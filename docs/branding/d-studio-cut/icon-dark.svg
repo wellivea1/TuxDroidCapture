@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="studio-dark-title" aria-describedby="studio-dark-desc">
+  <title id="studio-dark-title">TuxDroid Capture — Studio Cut Dark</title>
+  <desc id="studio-dark-desc">A silver D with a T cut through its center and a detached sky-blue recording tally bar on a charcoal application tile.</desc>
+  <rect width="128" height="128" rx="26" fill="#191B1E"/>
+  <rect x="24" y="14" width="40" height="10" fill="#73B7FF"/>
+  <path fill="#E8EAED" fill-rule="evenodd"
+        d="M24 32
+           H69
+           A39 39 0 0 1 69 110
+           H24
+           Z
+           M42 52
+           H84
+           V66
+           H70
+           V92
+           H56
+           V66
+           H42
+           Z"/>
+</svg>

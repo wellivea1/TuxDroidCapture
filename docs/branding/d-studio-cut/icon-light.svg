@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="studio-light-title" aria-describedby="studio-light-desc">
+  <title id="studio-light-title">TuxDroid Capture — Studio Cut Light</title>
+  <desc id="studio-light-desc">A deep-ink D with a T cut through its center and a detached cobalt-blue recording tally bar on a white application tile.</desc>
+  <rect width="128" height="128" rx="26" fill="#D5D8DC"/>
+  <rect x="1" y="1" width="126" height="126" rx="25" fill="#FFFFFF"/>
+  <rect x="24" y="14" width="40" height="10" fill="#005FB8"/>
+  <path fill="#202020" fill-rule="evenodd"
+        d="M24 32
+           H69
+           A39 39 0 0 1 69 110
+           H24
+           Z
+           M42 52
+           H84
+           V66
+           H70
+           V92
+           H56
+           V66
+           H42
+           Z"/>
+</svg>

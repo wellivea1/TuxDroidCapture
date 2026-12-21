@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="tux-droid-light-title" aria-describedby="tux-droid-light-desc">
+  <title id="tux-droid-light-title">TuxDroid Capture — Tux Droid Light</title>
+  <desc id="tux-droid-light-desc">An Android emerald dome and antennae merge with a minimalist penguin tuxedo and a central six-blade cobalt camera aperture.</desc>
+  <rect width="128" height="128" rx="26" fill="#D5D8DC"/>
+  <rect x="1" y="1" width="126" height="126" rx="25" fill="#F3F3F3"/>
+  <!-- Android emerald antennae (rounded 30 deg) -->
+  <line x1="46.5" y1="30" x2="37.5" y2="14.5" stroke="#1CA65A" stroke-width="5.6" stroke-linecap="round"/>
+  <line x1="81.5" y1="30" x2="90.5" y2="14.5" stroke="#1CA65A" stroke-width="5.6" stroke-linecap="round"/>
+  <!-- Android emerald dome cap -->
+  <path fill="#1CA65A" d="M 28 53 A 36 36 0 0 1 100 53 Z"/>
+  <!-- Symmetric penguin body & wings with clean negative space -->
+  <path fill="#20242A" stroke="#20242A" stroke-width="0" stroke-linejoin="round" d="M 28 58 C 19 69 14 84 15 95 C 16 101 22 103 27 97 L 33 90 C 35 101 38 109 42 114 H 86 C 90 109 93 101 95 90 L 101 97 C 106 103 112 101 113 95 C 114 84 109 69 100 58 Z"/>
+  <!-- Single uninterrupted white tuxedo chest overlapping bottom edge cleanly -->
+  <path fill="#FFFFFF" d="M 41 115.6 C 39 94 46 76 64 76 C 82 76 89 94 87 115.6 Z"/>
+  <!-- Compact geometric amber beak centered directly below aperture -->
+  <path fill="#E09100" stroke="#20242A" stroke-width="2.4" stroke-linejoin="round" d="M 55 83 H 73 L 64 94 Z"/>
+  <!-- Central 6-blade rotationally symmetric cobalt camera aperture -->
+  <circle cx="64" cy="59" r="23.5" fill="#F3F3F3"/>
+  <circle cx="64" cy="59" r="21.0" fill="#20242A"/>
+  <g fill="#005FB8">
+    <path d="M70.62 62.51L75.73 43.42A19.50 19.50 0 0 1 83.50 59.05Z"/>
+    <path d="M64.27 66.48L83.36 61.37A19.50 19.50 0 0 1 73.70 75.91Z"/>
+    <path d="M57.65 62.98L71.62 76.95A19.50 19.50 0 0 1 54.20 75.86Z"/>
+    <path d="M57.38 55.49L52.27 74.58A19.50 19.50 0 0 1 44.50 58.95Z"/>
+    <path d="M63.73 51.52L44.64 56.63A19.50 19.50 0 0 1 54.30 42.09Z"/>
+    <path d="M70.35 55.02L56.38 41.05A19.50 19.50 0 0 1 73.80 42.14Z"/>
+  </g>
+</svg>

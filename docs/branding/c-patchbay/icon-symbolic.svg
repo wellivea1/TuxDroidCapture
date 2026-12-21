@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" color="#202020" fill="currentColor" role="img" aria-labelledby="patchbay-symbolic-title" aria-describedby="patchbay-symbolic-desc">
+  <title id="patchbay-symbolic-title">TuxDroid Capture</title>
+  <desc id="patchbay-symbolic-desc">A branching signal path with separate video and audio terminals.</desc>
+  <path d="M1 7
+           H3
+           C4.5 7 4 3 7.5 3
+           H9
+           V5
+           H7.5
+           C6 5 6.5 6.5 5 8
+           C6.5 9.5 6 11 7.5 11
+           H9
+           V13
+           H7.5
+           C4 13 4.5 9 3 9
+           H1
+           Z"/>
+  <rect x="10" y="2" width="5" height="4"/>
+  <circle cx="12.5" cy="12" r="2.5"/>
+</svg>
