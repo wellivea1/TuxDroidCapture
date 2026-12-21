@@ -1,0 +1,29 @@
+# Build outputs
+build/
+builddir/
+*.o
+*.a
+*.so
+*.spv
+
+# Local third-party source trees & caches
+tools/
+subprojects/*
+!subprojects/*.wrap
+
+# Developer runtime traces & local evidence
+evidence/
+*.csv
+*.log
+*.bak
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

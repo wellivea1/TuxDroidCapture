@@ -1,0 +1,6 @@
+# Known process-lifetime caches in system GLib / Fontconfig / Pango libraries.
+# TuxDroid Capture's own code remains strictly checked by LeakSanitizer.
+leak:libfontconfig.so
+leak:libpangoft2-1.0.so
+leak:libgobject-2.0.so
+leak:libglib-2.0.so

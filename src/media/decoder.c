@@ -1,0 +1,360 @@
+#define _GNU_SOURCE
+
+#include "decoder.h"
+
+#include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/pixfmt.h>
+
+#include <stdlib.h>
+#include <string.h>
+
+struct TdcVideoDecoder {
+    TdcWireCodec        codec;
+    AVCodecContext     *ctx;
+    AVBufferRef        *hw_device_ctx;
+    AVPacket           *pkt;
+    AVFrame            *frame;
+    AVFrame            *sw_frame;
+
+    uint8_t            *config_buf;
+    size_t              config_len;
+    bool                prepend_config;
+    bool                awaiting_keyframe;
+
+    uint8_t            *pack_buf;
+    size_t              pack_cap;
+
+    TdcDiagDecodePath   decode_path;
+    TdcDiagTransferPath transfer_path;
+    TdcFallbackReason   fallback_reason;
+};
+
+static enum AVPixelFormat select_vaapi_format(AVCodecContext *ctx,
+                                              const enum AVPixelFormat *pix_fmts)
+{
+    (void)ctx;
+    for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
+        if (*p == AV_PIX_FMT_VAAPI) {
+            return AV_PIX_FMT_VAAPI;
+        }
+    }
+    return pix_fmts[0];
+}
+
+static enum AVCodecID map_wire_video_codec(TdcWireCodec codec)
+{
+    switch (codec) {
+    case TDC_WIRE_CODEC_H264: return AV_CODEC_ID_H264;
+    case TDC_WIRE_CODEC_H265: return AV_CODEC_ID_HEVC;
+    case TDC_WIRE_CODEC_AV1:  return AV_CODEC_ID_AV1;
+    default:                  return AV_CODEC_ID_NONE;
+    }
+}
+
+TdcVideoDecoder *tdc_video_decoder_create(const TdcDecoderConfig *cfg)
+{
+    if (cfg == NULL) {
+        return NULL;
+    }
+    enum AVCodecID cid = map_wire_video_codec(cfg->codec);
+    if (cid == AV_CODEC_ID_NONE) {
+        return NULL;
+    }
+
+    const AVCodec *codec = avcodec_find_decoder(cid);
+    if (codec == NULL) {
+        return NULL;
+    }
+
+    TdcVideoDecoder *dec = (TdcVideoDecoder *)calloc(1u, sizeof(*dec));
+    if (dec == NULL) {
+        return NULL;
+    }
+    dec->codec = cfg->codec;
+    dec->awaiting_keyframe = true;
+    dec->decode_path = TDC_DIAG_DECODE_CPU;
+    dec->transfer_path = TDC_DIAG_TRANSFER_CPU;
+    dec->fallback_reason = TDC_FALLBACK_NONE;
+
+    dec->ctx = avcodec_alloc_context3(codec);
+    dec->pkt = av_packet_alloc();
+    dec->frame = av_frame_alloc();
+    dec->sw_frame = av_frame_alloc();
+    if (dec->ctx == NULL || dec->pkt == NULL || dec->frame == NULL || dec->sw_frame == NULL) {
+        tdc_video_decoder_destroy(dec);
+        return NULL;
+    }
+
+    dec->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    dec->ctx->thread_count = 2;
+
+    if (cfg->allow_vaapi) {
+        const char *dev = (cfg->vaapi_device != NULL && cfg->vaapi_device[0] != '\0')
+                              ? cfg->vaapi_device
+                              : "/dev/dri/renderD128";
+        if (av_hwdevice_ctx_create(&dec->hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI, dev, NULL, 0) == 0) {
+            dec->ctx->hw_device_ctx = av_buffer_ref(dec->hw_device_ctx);
+            dec->ctx->get_format = select_vaapi_format;
+            dec->decode_path = TDC_DIAG_DECODE_VAAPI;
+            dec->transfer_path = TDC_DIAG_TRANSFER_GPU_READBACK;
+        } else {
+            dec->fallback_reason = TDC_FALLBACK_UNSUPPORTED;
+        }
+    } else {
+        dec->fallback_reason = TDC_FALLBACK_SOFTWARE;
+    }
+
+    if (avcodec_open2(dec->ctx, codec, NULL) < 0) {
+        /* If VA-API open failed, cleanly retry pure CPU software decode. */
+        if (dec->hw_device_ctx != NULL) {
+            avcodec_free_context(&dec->ctx);
+            av_buffer_unref(&dec->hw_device_ctx);
+            dec->ctx = avcodec_alloc_context3(codec);
+            if (dec->ctx == NULL) {
+                tdc_video_decoder_destroy(dec);
+                return NULL;
+            }
+            dec->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+            dec->ctx->thread_count = 2;
+            dec->decode_path = TDC_DIAG_DECODE_CPU;
+            dec->transfer_path = TDC_DIAG_TRANSFER_CPU;
+            dec->fallback_reason = TDC_FALLBACK_DRIVER;
+            if (avcodec_open2(dec->ctx, codec, NULL) < 0) {
+                tdc_video_decoder_destroy(dec);
+                return NULL;
+            }
+        } else {
+            tdc_video_decoder_destroy(dec);
+            return NULL;
+        }
+    }
+
+    return dec;
+}
+
+void tdc_video_decoder_destroy(TdcVideoDecoder *dec)
+{
+    if (dec == NULL) {
+        return;
+    }
+    if (dec->frame != NULL) {
+        av_frame_free(&dec->frame);
+    }
+    if (dec->sw_frame != NULL) {
+        av_frame_free(&dec->sw_frame);
+    }
+    if (dec->pkt != NULL) {
+        av_packet_free(&dec->pkt);
+    }
+    if (dec->ctx != NULL) {
+        avcodec_free_context(&dec->ctx);
+    }
+    if (dec->hw_device_ctx != NULL) {
+        av_buffer_unref(&dec->hw_device_ctx);
+    }
+    free(dec->config_buf);
+    free(dec->pack_buf);
+    free(dec);
+}
+
+bool tdc_video_decoder_set_config(TdcVideoDecoder *dec,
+                                  const uint8_t *config_data,
+                                  size_t config_size)
+{
+    if (dec == NULL || config_data == NULL || config_size == 0u || config_size > 1048576u) {
+        return false;
+    }
+    uint8_t *nb = (uint8_t *)realloc(dec->config_buf, config_size);
+    if (nb == NULL) {
+        return false;
+    }
+    memcpy(nb, config_data, config_size);
+    dec->config_buf = nb;
+    dec->config_len = config_size;
+    dec->prepend_config = true;
+    dec->awaiting_keyframe = true;
+    return true;
+}
+
+void tdc_video_decoder_request_keyframe(TdcVideoDecoder *dec)
+{
+    if (dec != NULL) {
+        dec->awaiting_keyframe = true;
+        if (dec->ctx != NULL) {
+            avcodec_flush_buffers(dec->ctx);
+        }
+    }
+}
+
+static bool pack_cpu_frame(TdcVideoDecoder *dec,
+                           const AVFrame *f,
+                           TdcDecodedFrame *out)
+{
+    if (f->width < 2 || f->height < 2) {
+        return false;
+    }
+    uint32_t w = (uint32_t)f->width;
+    uint32_t h = (uint32_t)f->height;
+    size_t y_size = (size_t)w * (size_t)h;
+    size_t uv_h = (size_t)(h + 1u) / 2u;
+    size_t uv_w = (size_t)(w + 1u) / 2u;
+    size_t needed = y_size + 2u * uv_w * uv_h;
+
+    if (dec->pack_cap < needed) {
+        uint8_t *nb = (uint8_t *)realloc(dec->pack_buf, needed);
+        if (nb == NULL) {
+            return false;
+        }
+        dec->pack_buf = nb;
+        dec->pack_cap = needed;
+    }
+
+    if (f->format == AV_PIX_FMT_NV12) {
+        for (uint32_t y = 0u; y < h; ++y) {
+            memcpy(dec->pack_buf + (size_t)y * w,
+                   f->data[0] + (size_t)y * (size_t)f->linesize[0],
+                   w);
+        }
+        uint8_t *dst_uv = dec->pack_buf + y_size;
+        for (size_t y = 0u; y < uv_h; ++y) {
+            memcpy(dst_uv + y * w,
+                   f->data[1] + y * (size_t)f->linesize[1],
+                   w);
+        }
+        out->format = TDC_DIAG_VIDEO_NV12;
+    } else if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
+        for (uint32_t y = 0u; y < h; ++y) {
+            memcpy(dec->pack_buf + (size_t)y * w,
+                   f->data[0] + (size_t)y * (size_t)f->linesize[0],
+                   w);
+        }
+        uint8_t *dst_u = dec->pack_buf + y_size;
+        uint8_t *dst_v = dst_u + uv_w * uv_h;
+        for (size_t y = 0u; y < uv_h; ++y) {
+            memcpy(dst_u + y * uv_w, f->data[1] + y * (size_t)f->linesize[1], uv_w);
+            memcpy(dst_v + y * uv_w, f->data[2] + y * (size_t)f->linesize[2], uv_w);
+        }
+        out->format = TDC_DIAG_VIDEO_I420;
+    } else {
+        return false;
+    }
+
+    out->width = w;
+    out->height = h;
+    out->pts_us = f->pts;
+    out->keyframe = ((f->flags & AV_FRAME_FLAG_KEY) != 0);
+    out->data = dec->pack_buf;
+    out->size = needed;
+    return true;
+}
+
+int tdc_video_decoder_decode(TdcVideoDecoder *dec,
+                             const uint8_t *packet,
+                             size_t packet_size,
+                             int64_t pts_us,
+                             bool is_keyframe,
+                             TdcDecodedFrameFn on_frame,
+                             void *user_data)
+{
+    if (dec == NULL || packet == NULL || packet_size == 0u) {
+        return -1;
+    }
+
+    if (dec->awaiting_keyframe && !is_keyframe) {
+        return 0; /* Drop delta frames cleanly until keyframe arrives. */
+    }
+
+    size_t prefix = (dec->prepend_config && dec->config_buf != NULL && dec->config_len > 0u)
+                        ? dec->config_len
+                        : 0u;
+    size_t total = prefix + packet_size;
+
+    av_packet_unref(dec->pkt);
+    if (av_new_packet(dec->pkt, (int)total) < 0) {
+        return -1;
+    }
+    if (prefix > 0u) {
+        memcpy(dec->pkt->data, dec->config_buf, prefix);
+        dec->prepend_config = false;
+    }
+    memcpy(dec->pkt->data + prefix, packet, packet_size);
+    dec->pkt->pts = pts_us;
+    if (is_keyframe) {
+        dec->pkt->flags |= AV_PKT_FLAG_KEY;
+    }
+
+    int rc = avcodec_send_packet(dec->ctx, dec->pkt);
+    av_packet_unref(dec->pkt);
+    if (rc < 0) {
+        dec->awaiting_keyframe = true;
+        return -1;
+    }
+
+    int emitted = 0;
+    for (;;) {
+        rc = avcodec_receive_frame(dec->ctx, dec->frame);
+        if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
+            break;
+        }
+        if (rc < 0) {
+            dec->awaiting_keyframe = true;
+            return -1;
+        }
+
+        const AVFrame *src = dec->frame;
+        if (dec->frame->format == AV_PIX_FMT_VAAPI) {
+            av_frame_unref(dec->sw_frame);
+            dec->sw_frame->format = AV_PIX_FMT_NV12;
+            if (av_hwframe_transfer_data(dec->sw_frame, dec->frame, 0) < 0) {
+                av_frame_unref(dec->frame);
+                return -1;
+            }
+            dec->sw_frame->pts = dec->frame->pts;
+            dec->sw_frame->flags = dec->frame->flags;
+            src = dec->sw_frame;
+        } else {
+            /* Update reported path if decoder selected software pixels. */
+            if (dec->decode_path == TDC_DIAG_DECODE_VAAPI) {
+                dec->decode_path = TDC_DIAG_DECODE_CPU;
+                dec->transfer_path = TDC_DIAG_TRANSFER_CPU;
+                dec->fallback_reason = TDC_FALLBACK_FORMAT;
+            }
+        }
+
+        dec->awaiting_keyframe = false;
+
+        TdcDecodedFrame out;
+        if (pack_cpu_frame(dec, src, &out)) {
+            if (on_frame != NULL) {
+                on_frame(&out, user_data);
+            }
+            emitted++;
+        }
+
+        av_frame_unref(dec->sw_frame);
+        av_frame_unref(dec->frame);
+    }
+    return emitted;
+}
+
+TdcDiagDecodePath tdc_video_decoder_path(const TdcVideoDecoder *dec)
+{
+    return (dec != NULL) ? dec->decode_path : TDC_DIAG_DECODE_UNKNOWN;
+}
+
+TdcDiagTransferPath tdc_video_decoder_transfer_path(const TdcVideoDecoder *dec)
+{
+    return (dec != NULL) ? dec->transfer_path : TDC_DIAG_TRANSFER_UNKNOWN;
+}
+
+TdcFallbackReason tdc_video_decoder_fallback_reason(const TdcVideoDecoder *dec)
+{
+    return (dec != NULL) ? dec->fallback_reason : TDC_FALLBACK_NONE;
+}
+
+bool tdc_video_decoder_awaiting_keyframe(const TdcVideoDecoder *dec)
+{
+    return (dec != NULL) ? dec->awaiting_keyframe : true;
+}

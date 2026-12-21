@@ -1,0 +1,179 @@
+#include "audio_ring.h"
+
+#include <math.h>
+#include <string.h>
+
+#define TDC_DEFAULT_STALE_NS (250ull * 1000000ull) /* 250 ms */
+
+static uint32_t float_to_bits(float f) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+static float bits_to_float(uint32_t bits) {
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+void tdc_audio_ring_init(TdcAudioRing *r) {
+    if (r == NULL) {
+        return;
+    }
+    memset(r->samples, 0, sizeof(r->samples));
+    atomic_init(&r->read_idx, 0u);
+    atomic_init(&r->write_idx, 0u);
+    atomic_init(&r->last_write_ns, 0u);
+    atomic_init(&r->written_samples, 0u);
+    atomic_init(&r->delivered_samples, 0u);
+    atomic_init(&r->silence_samples, 0u);
+    atomic_init(&r->underrun_samples, 0u);
+    atomic_init(&r->overrun_drops, 0u);
+    atomic_init(&r->session_live, false);
+    atomic_init(&r->audio_enabled, false);
+    atomic_init(&r->muted, false);
+    atomic_init(&r->stale_timeout_ns, TDC_DEFAULT_STALE_NS);
+    atomic_init(&r->peak_bits, float_to_bits(0.0f));
+    atomic_init(&r->has_pcm, false);
+}
+
+void tdc_audio_ring_set_gate(TdcAudioRing *r, bool session_live, bool audio_enabled) {
+    if (r == NULL) {
+        return;
+    }
+    atomic_store_explicit(&r->session_live, session_live, memory_order_release);
+    atomic_store_explicit(&r->audio_enabled, audio_enabled, memory_order_release);
+    if (!session_live || !audio_enabled) {
+        atomic_store_explicit(&r->peak_bits, float_to_bits(0.0f), memory_order_release);
+        atomic_store_explicit(&r->has_pcm, false, memory_order_release);
+    }
+}
+
+void tdc_audio_ring_set_muted(TdcAudioRing *r, bool muted) {
+    if (r == NULL) {
+        return;
+    }
+    atomic_store_explicit(&r->muted, muted, memory_order_release);
+}
+
+uint32_t tdc_audio_ring_push(TdcAudioRing *r,
+                             const int16_t *pcm,
+                             uint32_t sample_count,
+                             uint64_t now_ns) {
+    if (r == NULL || pcm == NULL || sample_count == 0u) {
+        return 0u;
+    }
+
+    /* Pre-mute linear peak computed on raw incoming phone PCM. */
+    float peak = 0.0f;
+    for (uint32_t i = 0u; i < sample_count; i++) {
+        int32_t v = pcm[i];
+        int32_t mag = (v < 0) ? -v : v;
+        float norm = (float)mag / 32768.0f;
+        if (norm > peak) {
+            peak = norm;
+        }
+    }
+    if (peak > 1.0f) {
+        peak = 1.0f;
+    }
+    atomic_store_explicit(&r->peak_bits, float_to_bits(peak), memory_order_relaxed);
+    atomic_store_explicit(&r->has_pcm, true, memory_order_release);
+    atomic_store_explicit(&r->last_write_ns, now_ns, memory_order_release);
+
+    uint32_t w = atomic_load_explicit(&r->write_idx, memory_order_relaxed);
+    uint32_t rd = atomic_load_explicit(&r->read_idx, memory_order_acquire);
+    uint32_t used = w - rd;
+    uint32_t free_space = TDC_AUDIO_RING_SAMPLES - used;
+
+    uint32_t to_write = sample_count;
+    if (to_write > free_space) {
+        uint32_t dropped = to_write - free_space;
+        atomic_fetch_add_explicit(&r->overrun_drops, dropped, memory_order_relaxed);
+        /* Keep newest audio by advancing input pointer when overflowing. */
+        pcm += dropped;
+        to_write = free_space;
+    }
+
+    for (uint32_t i = 0u; i < to_write; i++) {
+        r->samples[(w + i) & TDC_AUDIO_RING_MASK] = pcm[i];
+    }
+    atomic_store_explicit(&r->write_idx, w + to_write, memory_order_release);
+    atomic_fetch_add_explicit(&r->written_samples, to_write, memory_order_relaxed);
+    return to_write;
+}
+
+bool tdc_audio_ring_pull_rt(TdcAudioRing *r,
+                            int16_t *out_pcm,
+                            uint32_t sample_count,
+                            uint64_t now_ns) {
+    if (out_pcm == NULL || sample_count == 0u) {
+        return false;
+    }
+    if (r == NULL) {
+        memset(out_pcm, 0, (size_t)sample_count * sizeof(int16_t));
+        return false;
+    }
+
+    bool live    = atomic_load_explicit(&r->session_live, memory_order_acquire);
+    bool enabled = atomic_load_explicit(&r->audio_enabled, memory_order_acquire);
+    bool muted   = atomic_load_explicit(&r->muted, memory_order_acquire);
+    uint64_t last_ns = atomic_load_explicit(&r->last_write_ns, memory_order_acquire);
+    uint64_t stale_ns = atomic_load_explicit(&r->stale_timeout_ns, memory_order_relaxed);
+    bool fresh = (last_ns != 0u) && (now_ns <= last_ns || (now_ns - last_ns) <= stale_ns);
+
+    uint32_t rd = atomic_load_explicit(&r->read_idx, memory_order_relaxed);
+    uint32_t w  = atomic_load_explicit(&r->write_idx, memory_order_acquire);
+    uint32_t avail = w - rd;
+
+    /* Final-boundary gate: when stopped, disabled, muted, or stale, discard
+     * queued samples (so old speech never replays on unmute/resume) and emit
+     * exact digital silence. */
+    if (!live || !enabled || muted || !fresh) {
+        if (avail > 0u) {
+            /* Drain up to available samples (or all buffered when gated). */
+            atomic_store_explicit(&r->read_idx, w, memory_order_release);
+        }
+        memset(out_pcm, 0, (size_t)sample_count * sizeof(int16_t));
+        atomic_fetch_add_explicit(&r->silence_samples, sample_count, memory_order_relaxed);
+        return false;
+    }
+
+    uint32_t take = (avail < sample_count) ? avail : sample_count;
+    for (uint32_t i = 0u; i < take; i++) {
+        out_pcm[i] = r->samples[(rd + i) & TDC_AUDIO_RING_MASK];
+    }
+    if (take > 0u) {
+        atomic_store_explicit(&r->read_idx, rd + take, memory_order_release);
+        atomic_fetch_add_explicit(&r->delivered_samples, take, memory_order_relaxed);
+    }
+    if (take < sample_count) {
+        uint32_t missing = sample_count - take;
+        memset(out_pcm + take, 0, (size_t)missing * sizeof(int16_t));
+        atomic_fetch_add_explicit(&r->underrun_samples, missing, memory_order_relaxed);
+    }
+    return take > 0u;
+}
+
+uint32_t tdc_audio_ring_level(const TdcAudioRing *r) {
+    if (r == NULL) {
+        return 0u;
+    }
+    uint32_t w  = atomic_load_explicit(&r->write_idx, memory_order_acquire);
+    uint32_t rd = atomic_load_explicit(&r->read_idx, memory_order_acquire);
+    return w - rd;
+}
+
+float tdc_audio_ring_peak(const TdcAudioRing *r, bool *out_has_pcm) {
+    if (r == NULL) {
+        if (out_has_pcm != NULL) {
+            *out_has_pcm = false;
+        }
+        return 0.0f;
+    }
+    if (out_has_pcm != NULL) {
+        *out_has_pcm = atomic_load_explicit(&r->has_pcm, memory_order_acquire);
+    }
+    return bits_to_float(atomic_load_explicit(&r->peak_bits, memory_order_relaxed));
+}

@@ -1,0 +1,245 @@
+#define _GNU_SOURCE
+
+#include "audio_pipe.h"
+#include "audio_ring.h"
+#include "av_clock.h"
+#include "decoder.h"
+#include "platform_internal.h"
+#include "timing_csv.h"
+
+#include <libavcodec/avcodec.h>
+#include <libavutil/opt.h>
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void test_av_clock_and_timerfd(void)
+{
+    TdcAvClock clk;
+    tdc_av_clock_init(&clk, TDC_PACING_SMOOTH);
+
+    bool late = false;
+    uint64_t t0 = tdc_av_clock_schedule_video(&clk, 1000000LL, 5000000ULL, &late);
+    assert(!late);
+    assert(t0 > 5000000ULL); /* Smooth cushion added */
+
+    /* Early burst packet must NOT snap anchor backward aggressively. */
+    uint64_t t1 = tdc_av_clock_schedule_video(&clk, 1033333LL, 5025000ULL, &late);
+    assert(!late);
+    assert(t1 > t0);
+
+    /* Minimum pacing targets arrival time immediately. */
+    TdcAvClock min_clk;
+    tdc_av_clock_init(&min_clk, TDC_PACING_MINIMUM);
+    uint64_t m0 = tdc_av_clock_schedule_video(&min_clk, 1000000LL, 5000000ULL, &late);
+    assert(m0 == 5000000ULL);
+
+    /* A/V drift tracking bounds compensation to [-500, +500] ppm. */
+    double c0 = tdc_av_clock_update_audio(&clk, 1000000LL, t0);
+    assert(c0 == 0.0);
+    double c1 = tdc_av_clock_update_audio(&clk, 1500000LL, t0 + 520000ULL);
+    assert(c1 < 0.0 && c1 >= -TDC_AV_MAX_COMP_PPM);
+
+    /* Real CLOCK_MONOTONIC timerfd absolute wait (~5 ms). */
+    int tfd = tdc_timerfd_create_monotonic();
+    assert(tfd >= 0);
+    uint64_t now_us = tdc_clock_monotonic_ns() / 1000ULL;
+    assert(tdc_timerfd_wait_until_us(tfd, now_us + 5000ULL));
+    uint64_t after_us = tdc_clock_monotonic_ns() / 1000ULL;
+    assert(after_us >= now_us + 4000ULL);
+    close(tfd);
+}
+
+static void test_audio_pipe_equal_rate_swr_compensation(void)
+{
+    TdcAudioRing ring;
+    tdc_audio_ring_init(&ring);
+    tdc_audio_ring_set_gate(&ring, true, true);
+    tdc_audio_ring_set_muted(&ring, false);
+
+    TdcAudioPipeConfig cfg = {
+        .codec = TDC_AUDIO_IN_PCM_S16LE,
+        .in_sample_rate = 48000u,
+        .in_channels = 2u,
+        .extradata = NULL,
+        .extradata_size = 0u,
+    };
+    TdcAudioPipe *pipe = tdc_audio_pipe_create(&cfg);
+    assert(pipe != NULL);
+
+    /* Equal-rate (48 kHz -> 48 kHz) MUST succeed on swr_set_compensation! */
+    assert(tdc_audio_pipe_set_compensation_ppm(pipe, 150.0));
+    assert(tdc_audio_pipe_set_compensation_ppm(pipe, -150.0));
+
+    int16_t pcm[480 * 2];
+    for (int i = 0; i < 480; ++i) {
+        int16_t v = (int16_t)(sin(6.2831853 * 440.0 * (double)i / 48000.0) * 18000.0);
+        pcm[2 * i] = v;
+        pcm[2 * i + 1] = v;
+    }
+
+    uint64_t now_ns = tdc_clock_monotonic_ns();
+    int pushed = tdc_audio_pipe_ingest(pipe, (const uint8_t *)pcm, sizeof(pcm), 0, now_ns, &ring);
+    assert(pushed > 0);
+
+    int16_t out[480 * 2];
+    bool live = tdc_audio_ring_pull_rt(&ring, out, 480u * 2u, now_ns + 1000000ULL);
+    assert(live);
+
+    int32_t peak = 0;
+    for (int i = 0; i < 480 * 2; ++i) {
+        int32_t a = abs((int)out[i]);
+        if (a > peak) peak = a;
+    }
+    assert(peak > 10000);
+
+    tdc_audio_pipe_destroy(pipe);
+}
+
+typedef struct DecCapture {
+    int      frames;
+    uint32_t w;
+    uint32_t h;
+    int64_t  last_pts;
+} DecCapture;
+
+static void on_decoded_frame(const TdcDecodedFrame *frame, void *user_data)
+{
+    DecCapture *cap = (DecCapture *)user_data;
+    cap->frames++;
+    cap->w = frame->width;
+    cap->h = frame->height;
+    cap->last_pts = frame->pts_us;
+}
+
+static void test_h264_decode_and_keyframe_gate(void)
+{
+    /* Encode 3 synthetic 160x120 H.264 frames using FFmpeg if libx264/openh264 is present,
+     * otherwise validate decoder init + keyframe gate + clean teardown. */
+    TdcDecoderConfig dcfg = {
+        .codec = TDC_WIRE_CODEC_H264,
+        .allow_vaapi = false,
+        .vaapi_device = NULL,
+    };
+    TdcVideoDecoder *dec = tdc_video_decoder_create(&dcfg);
+    assert(dec != NULL);
+    assert(tdc_video_decoder_path(dec) == TDC_DIAG_DECODE_CPU);
+    assert(tdc_video_decoder_awaiting_keyframe(dec));
+
+    /* Non-keyframe packet MUST be dropped cleanly while awaiting_keyframe == true. */
+    uint8_t dummy[8] = {0, 0, 0, 1, 0x41, 0x9a, 0x00, 0x00};
+    DecCapture cap;
+    memset(&cap, 0, sizeof(cap));
+    assert(tdc_video_decoder_decode(dec, dummy, sizeof(dummy), 1000, false, on_decoded_frame, &cap) == 0);
+    assert(cap.frames == 0);
+    assert(tdc_video_decoder_awaiting_keyframe(dec));
+
+    const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_H264);
+    if (enc != NULL) {
+        AVCodecContext *ectx = avcodec_alloc_context3(enc);
+        ectx->width = 160;
+        ectx->height = 120;
+        ectx->time_base = (AVRational){1, 30};
+        ectx->framerate = (AVRational){30, 1};
+        ectx->pix_fmt = AV_PIX_FMT_YUV420P;
+        ectx->gop_size = 10;
+        ectx->max_b_frames = 0;
+        (void)av_opt_set(ectx->priv_data, "tune", "zerolatency", 0);
+        if (avcodec_open2(ectx, enc, NULL) == 0) {
+            AVFrame *f = av_frame_alloc();
+            f->format = AV_PIX_FMT_YUV420P;
+            f->width = 160;
+            f->height = 120;
+            assert(av_frame_get_buffer(f, 0) == 0);
+            AVPacket *pkt = av_packet_alloc();
+
+            for (int i = 0; i < 3; ++i) {
+                memset(f->data[0], 60 + i * 40, (size_t)f->linesize[0] * 120u);
+                memset(f->data[1], 128, (size_t)f->linesize[1] * 60u);
+                memset(f->data[2], 128, (size_t)f->linesize[2] * 60u);
+                f->pts = i * 33333;
+                assert(avcodec_send_frame(ectx, f) == 0);
+                while (avcodec_receive_packet(ectx, pkt) == 0) {
+                    bool kf = ((pkt->flags & AV_PKT_FLAG_KEY) != 0);
+                    int n = tdc_video_decoder_decode(dec, pkt->data, (size_t)pkt->size,
+                                                     pkt->pts, kf, on_decoded_frame, &cap);
+                    assert(n >= 0);
+                    av_packet_unref(pkt);
+                }
+            }
+            assert(cap.frames >= 1);
+            assert(cap.w == 160u && cap.h == 120u);
+            assert(!tdc_video_decoder_awaiting_keyframe(dec));
+
+            /* Requesting keyframe re-engages the gate cleanly. */
+            tdc_video_decoder_request_keyframe(dec);
+            assert(tdc_video_decoder_awaiting_keyframe(dec));
+
+            av_packet_free(&pkt);
+            av_frame_free(&f);
+        }
+        avcodec_free_context(&ectx);
+    }
+
+    tdc_video_decoder_destroy(dec);
+}
+
+static void test_timing_csv_output(void)
+{
+    char dir[] = "/tmp/tdc_timing_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+
+    TdcTimingCsv *csv = tdc_timing_csv_open(dir);
+    assert(csv != NULL);
+
+    for (uint64_t f = 1u; f <= 5u; ++f) {
+        double base = 1000.0 + (double)f * 33.333;
+        TdcCaptureTimingRow crow = {
+            .session = 1u,
+            .frame = f,
+            .packet_ms = base,
+            .decode_start_ms = base + 0.5,
+            .decode_end_ms = base + 2.0,
+            .convert_end_ms = base + 3.0,
+            .publish_ms = base + 4.0,
+            .source_gap_ms = (f == 1u) ? NAN : 33.333,
+            .queue_dropped = 0u,
+            .queue_late = 0u,
+        };
+        assert(tdc_timing_csv_write_capture(csv, &crow));
+
+        TdcPreviewTimingRow prow = {
+            .session = 1u,
+            .frame = f,
+            .ok = true,
+            .copy_start_ms = base + 4.5,
+            .copy_end_ms = base + 5.0,
+            .present_start_ms = base + 5.2,
+            .present_end_ms = base + 6.0,
+        };
+        assert(tdc_timing_csv_write_preview(csv, &prow));
+        assert(tdc_timing_csv_write_receiver(csv, base + 7.0));
+    }
+    assert(tdc_timing_csv_row_count(csv) == 15u);
+    tdc_timing_csv_close(csv);
+
+    char p[512];
+    snprintf(p, sizeof(p), "%s/capture.csv", dir); unlink(p);
+    snprintf(p, sizeof(p), "%s/preview.csv", dir); unlink(p);
+    snprintf(p, sizeof(p), "%s/receiver.csv", dir); unlink(p);
+    rmdir(dir);
+}
+
+int main(void)
+{
+    test_av_clock_and_timerfd();
+    test_audio_pipe_equal_rate_swr_compensation();
+    test_h264_decode_and_keyframe_gate();
+    test_timing_csv_output();
+    puts("test_media_core: PASS");
+    return 0;
+}

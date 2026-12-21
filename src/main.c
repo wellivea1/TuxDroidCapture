@@ -1,0 +1,162 @@
+#define _GNU_SOURCE
+
+#include "linux_backend.h"
+#include "platform_internal.h"
+#include "tdc/commands.h"
+#include "tdc/state.h"
+#include "ui_internal.h"
+
+#include <gtk/gtk.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef struct TdcAppBootstrap {
+    TdcLinuxBackend *backend;
+    TdcController   *controller;
+    TdcUiApp        *ui;
+    char             css_path[TDC_PATH_MAX];
+} TdcAppBootstrap;
+
+static uint64_t monotonic_us(void)
+{
+    return tdc_clock_monotonic_ns() / 1000ULL;
+}
+
+static void resolve_css_path(char out_path[TDC_PATH_MAX])
+{
+    out_path[0] = '\0';
+    const char *env_css = getenv("TDC_CSS_PATH");
+    if (env_css != NULL && env_css[0] != '\0' && access(env_css, R_OK) == 0) {
+        (void)snprintf(out_path, TDC_PATH_MAX, "%s", env_css);
+        return;
+    }
+
+    static const char *const candidates[] = {
+        "data/style.css",
+        "/usr/share/tuxdroid-capture/style.css",
+        "/usr/local/share/tuxdroid-capture/style.css",
+    };
+    for (size_t i = 0u; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        if (access(candidates[i], R_OK) == 0) {
+            (void)snprintf(out_path, TDC_PATH_MAX, "%s", candidates[i]);
+            return;
+        }
+    }
+}
+
+static void on_backend_state_event(void *user_data)
+{
+    TdcAppBootstrap *boot = (TdcAppBootstrap *)user_data;
+    if (boot != NULL && boot->ui != NULL) {
+        tdc_ui_app_notify_state_changed(boot->ui);
+    }
+}
+
+static void on_backend_preview_ready(void *user_data)
+{
+    TdcAppBootstrap *boot = (TdcAppBootstrap *)user_data;
+    if (boot != NULL && boot->ui != NULL) {
+        tdc_ui_app_notify_preview_ready(boot->ui);
+    }
+}
+
+static void on_gtk_activate(GtkApplication *gtk_app, gpointer user_data)
+{
+    TdcAppBootstrap *boot = (TdcAppBootstrap *)user_data;
+    if (boot->ui != NULL && boot->ui->window != NULL) {
+        gtk_window_present(GTK_WINDOW(boot->ui->window));
+        return;
+    }
+
+    resolve_css_path(boot->css_path);
+
+    TdcLinuxBackendOpts bopts = {
+        .main_context = g_main_context_default(),
+        .enable_pipewire = true,
+        .enable_avahi = true,
+        .config_path = NULL,
+        .on_state_event = on_backend_state_event,
+        .on_preview_ready = on_backend_preview_ready,
+        .hook_user_data = boot,
+    };
+
+    boot->backend = tdc_linux_backend_create(&bopts);
+    if (boot->backend == NULL) {
+        g_printerr("tuxdroid-capture: failed to initialize Linux backend\n");
+        g_application_quit(G_APPLICATION(gtk_app));
+        return;
+    }
+
+    boot->controller = tdc_controller_create(tdc_linux_backend_as_backend(boot->backend));
+    if (boot->controller == NULL) {
+        g_printerr("tuxdroid-capture: failed to initialize state controller\n");
+        tdc_linux_backend_destroy(boot->backend);
+        boot->backend = NULL;
+        g_application_quit(G_APPLICATION(gtk_app));
+        return;
+    }
+
+    tdc_linux_backend_bind_controller(boot->backend, boot->controller);
+
+    boot->ui = tdc_ui_app_create(gtk_app,
+                                 boot->controller,
+                                 tdc_linux_backend_as_backend(boot->backend),
+                                 boot->css_path[0] != '\0' ? boot->css_path : NULL);
+    if (boot->ui == NULL) {
+        g_printerr("tuxdroid-capture: failed to create GTK4 window\n");
+        g_application_quit(G_APPLICATION(gtk_app));
+        return;
+    }
+
+    /* Non-intrusive startup inventory: load config, check ADB, refresh USB & wireless discovery.
+     * Never initiates capture automatically (INV-01). */
+    TdcCommand startup_cmds[4] = {
+        { .kind = TDC_CMD_RELOAD_CONFIG,     .issued_at_us = monotonic_us() },
+        { .kind = TDC_CMD_CHECK_ADB,         .issued_at_us = monotonic_us() },
+        { .kind = TDC_CMD_REFRESH_DEVICES,   .issued_at_us = monotonic_us() },
+        { .kind = TDC_CMD_REFRESH_DISCOVERY, .issued_at_us = monotonic_us() },
+    };
+    for (size_t i = 0u; i < 4u; ++i) {
+        (void)tdc_ui_dispatch(boot->ui, &startup_cmds[i]);
+    }
+}
+
+static void on_gtk_shutdown(GtkApplication *gtk_app, gpointer user_data)
+{
+    (void)gtk_app;
+    TdcAppBootstrap *boot = (TdcAppBootstrap *)user_data;
+
+    if (boot->ui != NULL) {
+        TdcUiApp *ui = boot->ui;
+        boot->ui = NULL;
+        tdc_ui_app_destroy(ui);
+    }
+    if (boot->controller != NULL) {
+        TdcCommand shut = { .kind = TDC_CMD_SHUTDOWN, .issued_at_us = monotonic_us() };
+        (void)tdc_controller_dispatch(boot->controller, &shut);
+        tdc_controller_destroy(boot->controller);
+        boot->controller = NULL;
+    }
+    if (boot->backend != NULL) {
+        tdc_linux_backend_destroy(boot->backend);
+        boot->backend = NULL;
+    }
+}
+
+int main(int argc, char **argv)
+{
+    TdcAppBootstrap boot;
+    memset(&boot, 0, sizeof(boot));
+
+    GtkApplication *app = gtk_application_new("io.github.wellivea1.TuxDroidCapture",
+                                              G_APPLICATION_DEFAULT_FLAGS);
+    g_signal_connect(app, "activate", G_CALLBACK(on_gtk_activate), &boot);
+    g_signal_connect(app, "shutdown", G_CALLBACK(on_gtk_shutdown), &boot);
+
+    int status = g_application_run(G_APPLICATION(app), argc, argv);
+    g_object_unref(app);
+    return status;
+}

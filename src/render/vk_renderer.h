@@ -1,0 +1,75 @@
+#ifndef TDC_VK_RENDERER_H
+#define TDC_VK_RENDERER_H
+
+#include "tdc/composition.h"
+#include "tdc/diagnostics.h"
+#include "cpu_renderer.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * Dedicated-owner Vulkan GPU 4-scaler renderer & hardware capability probe
+ * (Phase 7; owned by Agent A; reconciled ARCHITECTURE.md §5.4 & §5.5).
+ *
+ * Enforces:
+ *   - Single Vulkan logical device + single graphics queue ownership.
+ *   - Prefers real hardware GPUs (discrete -> integrated, e.g. RADV Phoenix2)
+ *     over software rasterizers (llvmpipe).
+ *   - Full GPU offscreen 3-pass pipeline using compiled SPIR-V shaders:
+ *       Pass 1: color.frag.spv (NV12/I420 BT.709 -> oriented/mirrored RGBA)
+ *       Pass 2: scale.frag.spv (EWA Lanczos Sharp 2048-LUT / Separable Lanczos-3 /
+ *                               Bilinear / Nearest + Fit/Fill/Zoom/Pan -> BGRA)
+ *       Pass 3: nv12_pack.frag.spv (BT.709 limited-range GPU Y + UV packing -> NV12)
+ */
+
+#define TDC_EWA_LUT_ENTRIES 2048u
+
+typedef struct TdcVkCapabilities {
+    bool     available;
+    bool     is_hardware_gpu;
+    char     device_name[256];
+    uint32_t api_version;
+    uint32_t vendor_id;
+    uint32_t device_id;
+    bool     ext_external_memory_fd;
+    bool     ext_dmabuf;
+    bool     ext_drm_format_modifier;
+    bool     ext_external_fence_fd;
+    bool     ext_timeline_semaphore;
+} TdcVkCapabilities;
+
+typedef struct TdcVkRenderer TdcVkRenderer;
+
+/* Fills out_lut[2048] with the mpv/WinDroidCapture ewa_lanczossharp Jinc kernel. */
+void tdc_ewa_lanczos_sharp_lut(float out_lut[TDC_EWA_LUT_ENTRIES]);
+
+/* Initializes Vulkan device, graphics pipelines, EWA 1D LUT texture, and SPIR-V
+ * shader modules from shader_dir (quad.vert.spv, color.frag.spv, scale.frag.spv,
+ * nv12_pack.frag.spv). */
+TdcVkRenderer *tdc_vk_renderer_create(const char *shader_dir,
+                                      TdcVkCapabilities *out_caps);
+
+void tdc_vk_renderer_destroy(TdcVkRenderer *vk);
+
+const TdcVkCapabilities *tdc_vk_renderer_caps(const TdcVkRenderer *vk);
+bool                     tdc_vk_renderer_shaders_ready(const TdcVkRenderer *vk);
+
+/* Executes the full GPU composition pipeline on the owning thread:
+ *   - Always renders out_width x out_height BGRA into out_bgra (if non-NULL)
+ *   - Also runs GPU nv12_pack.frag.spv into out_nv12 (if non-NULL)
+ *   - Supports all 4 TdcScaler modes (EWA Lanczos Sharp, Lanczos 3, Bilinear, Nearest)
+ * Returns true on GPU execution success, false to trigger CPU fallback. */
+bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
+                             const TdcCpuSourceFrame *src,
+                             const TdcComposition *comp,
+                             TdcCompositionTarget target,
+                             uint32_t out_width,
+                             uint32_t out_height,
+                             uint8_t *out_bgra,
+                             size_t out_bgra_cap,
+                             uint8_t *out_nv12,
+                             size_t out_nv12_cap);
+
+#endif /* TDC_VK_RENDERER_H */

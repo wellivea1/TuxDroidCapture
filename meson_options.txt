@@ -1,0 +1,22 @@
+option('android_server', type: 'combo', choices: ['prebuilt', 'build', 'disabled'], value: 'disabled',
+       description: 'How to supply scrcpy-server-tdc (prebuilt verified DEX, build with JDK/SDK, or disabled for headless/sim dev)')
+option('prebuilt_server_dir', type: 'string', value: 'android-server/prebuilt',
+       description: 'Directory containing verified scrcpy-server-tdc and manifest JSON when android_server=prebuilt')
+option('ui', type: 'feature', value: 'auto',
+       description: 'Build GTK4 desktop UI (requires gtk4 >= 4.16)')
+option('pipewire', type: 'feature', value: 'auto',
+       description: 'Build PipeWire virtual camera and virtual microphone outputs')
+option('ffmpeg', type: 'feature', value: 'auto',
+       description: 'Build FFmpeg decode and audio resampling pipeline')
+option('vulkan', type: 'feature', value: 'auto',
+       description: 'Build Vulkan + SPIR-V GPU composition backend')
+option('egl', type: 'feature', value: 'auto',
+       description: 'Build OpenGL/EGL GPU composition fallback backend')
+option('avahi', type: 'feature', value: 'auto',
+       description: 'Build native avahi-client mDNS wireless discovery provider')
+option('v4l2', type: 'feature', value: 'auto',
+       description: 'Build optional v4l2loopback compatibility video sink')
+option('scrcpy_adapter', type: 'feature', value: 'auto',
+       description: 'Build managed scrcpy-tdc exporter from pinned upstream source')
+option('tests', type: 'boolean', value: true,
+       description: 'Build unit, component, and integration tests')

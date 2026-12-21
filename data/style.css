@@ -1,0 +1,903 @@
+/* TuxDroid Capture — GTK 4.16+ */
+
+.tuxdroid,
+.tuxdroid.td-theme-light {
+    --td-bg: #F3F3F3;
+    --td-surface: #FFFFFF;
+    --td-nav: #E5E8EC;
+    --td-text: #202020;
+    --td-muted: #5F656D;
+    --td-border: #BFC4CB;
+    --td-control-border: #737B86;
+    --td-accent: #005FB8;
+    --td-on-accent: #FFFFFF;
+    --td-accent-hover: #0055A6;
+    --td-accent-pressed: #004887;
+    --td-hover: #E9EDF2;
+    --td-pressed: #DCE3EB;
+    --td-focus: #005FB8;
+    --td-warning: #8A5700;
+    --td-success: #137333;
+    --td-info: #005A9E;
+    --td-error: #B3261E;
+    --td-preview: #000000;
+    --td-preview-text: #DCDCDC;
+    --td-meter-track: #DCE1E6;
+}
+
+.tuxdroid.td-theme-dark {
+    --td-bg: #191B1E;
+    --td-surface: #25282C;
+    --td-nav: #101215;
+    --td-text: #E8EAED;
+    --td-muted: #9EA6B0;
+    --td-border: #464C54;
+    --td-control-border: #808B98;
+    --td-accent: #005FB8;
+    --td-on-accent: #FFFFFF;
+    --td-accent-hover: #096BC9;
+    --td-accent-pressed: #004887;
+    --td-hover: #30353B;
+    --td-pressed: #343B43;
+    --td-focus: #73B7FF;
+    --td-warning: #F4BD59;
+    --td-success: #6BDF8D;
+    --td-info: #73B7FF;
+    --td-error: #FF7D7D;
+    --td-preview: #000000;
+    --td-preview-text: #DCDCDC;
+    --td-meter-track: #343A40;
+}
+
+.tuxdroid.td-theme-light.td-high-contrast {
+    --td-bg: var(--window-bg-color, #FFFFFF);
+    --td-surface: var(--view-bg-color, #FFFFFF);
+    --td-nav: var(--window-bg-color, #FFFFFF);
+    --td-text: var(--window-fg-color, #000000);
+    --td-muted: #202020;
+    --td-border: var(--window-fg-color, #000000);
+    --td-control-border: var(--window-fg-color, #000000);
+    --td-accent: #003F91;
+    --td-on-accent: #FFFFFF;
+    --td-accent-hover: #003F91;
+    --td-accent-pressed: #000000;
+    --td-hover: #E0E0E0;
+    --td-pressed: #C8C8C8;
+    --td-focus: #000000;
+    --td-success: #005A00;
+    --td-info: #003F91;
+    --td-warning: #684000;
+    --td-error: #900000;
+    --td-preview: #000000;
+    --td-preview-text: #FFFFFF;
+    --td-meter-track: #FFFFFF;
+}
+
+.tuxdroid.td-theme-dark.td-high-contrast {
+    --td-bg: var(--window-bg-color, #000000);
+    --td-surface: var(--view-bg-color, #000000);
+    --td-nav: var(--window-bg-color, #000000);
+    --td-text: var(--window-fg-color, #FFFFFF);
+    --td-muted: #E6E6E6;
+    --td-border: var(--window-fg-color, #FFFFFF);
+    --td-control-border: var(--window-fg-color, #FFFFFF);
+    --td-accent: #FFFF00;
+    --td-on-accent: #000000;
+    --td-accent-hover: #FFFF00;
+    --td-accent-pressed: #FFFFFF;
+    --td-hover: #242424;
+    --td-pressed: #383838;
+    --td-focus: #00FFFF;
+    --td-success: #80FF80;
+    --td-info: #80DFFF;
+    --td-warning: #FFFF80;
+    --td-error: #FF9999;
+    --td-preview: #000000;
+    --td-preview-text: #FFFFFF;
+    --td-meter-track: #000000;
+}
+
+.tuxdroid {
+    color: var(--td-text);
+    background-color: var(--td-bg);
+}
+
+.tuxdroid .td-page,
+.tuxdroid .td-workspace,
+.tuxdroid .td-page-stack,
+.tuxdroid viewport {
+    color: var(--td-text);
+    background-color: var(--td-bg);
+}
+
+.tuxdroid .td-page {
+    padding: 12px;
+}
+
+.tuxdroid .td-section-title,
+.tuxdroid .td-heading,
+.tuxdroid .td-inspector-title {
+    font-weight: 600;
+}
+
+.tuxdroid .td-secondary,
+.tuxdroid .td-muted,
+.tuxdroid .td-hint,
+.tuxdroid .td-status-category {
+    color: var(--td-muted);
+}
+
+.tuxdroid .td-secondary,
+.tuxdroid .td-hint {
+    font-size: 0.95em;
+}
+
+.tuxdroid .td-timing {
+    color: var(--td-muted);
+    font-size: 0.92em;
+    font-weight: 500;
+}
+
+.tuxdroid .td-numeric,
+.tuxdroid .td-meter-value,
+.tuxdroid .td-preview-hud,
+.tuxdroid .td-countdown {
+    font-feature-settings: "tnum" 1;
+}
+
+.tuxdroid separator {
+    background-color: var(--td-border);
+    background-image: none;
+    min-width: 1px;
+    min-height: 1px;
+    border: 0;
+}
+
+.tuxdroid button,
+.tuxdroid entry,
+.tuxdroid spinbutton,
+.tuxdroid passwordentry,
+.tuxdroid .td-flat-control {
+    min-height: 26px;
+    padding: 0 8px;
+    color: var(--td-text);
+    background-color: var(--td-surface);
+    background-image: none;
+    border: 1px solid var(--td-control-border);
+    border-radius: 2px;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    transition: none;
+}
+
+.tuxdroid button:hover,
+.tuxdroid .td-flat-control:hover {
+    background-color: var(--td-hover);
+}
+
+.tuxdroid button:active,
+.tuxdroid button:checked,
+.tuxdroid .td-flat-control:active {
+    background-color: var(--td-pressed);
+}
+
+.tuxdroid button:disabled,
+.tuxdroid entry:disabled,
+.tuxdroid dropdown:disabled > button,
+.tuxdroid spinbutton:disabled,
+.tuxdroid passwordentry:disabled,
+.tuxdroid checkbutton:disabled {
+    color: var(--td-muted);
+    border-color: var(--td-border);
+    background-image: none;
+    opacity: 1;
+    box-shadow: none;
+}
+
+.tuxdroid button:disabled,
+.tuxdroid entry:disabled,
+.tuxdroid dropdown:disabled > button,
+.tuxdroid spinbutton:disabled,
+.tuxdroid passwordentry:disabled {
+    background-color: var(--td-bg);
+}
+
+.tuxdroid button:focus-visible,
+.tuxdroid entry:focus-visible,
+.tuxdroid entry:focus-within,
+.tuxdroid spinbutton:focus-within,
+.tuxdroid passwordentry:focus-within,
+.tuxdroid dropdown:focus-visible > button,
+.tuxdroid checkbutton:focus-visible,
+.tuxdroid scale:focus-visible,
+.tuxdroid row:focus-visible,
+.tuxdroid .td-flat-control:focus-visible,
+.tuxdroid .td-preview:focus-visible {
+    outline: 2px solid var(--td-focus);
+    outline-offset: 1px;
+}
+
+.tuxdroid entry > text,
+.tuxdroid spinbutton > text,
+.tuxdroid passwordentry > text {
+    color: inherit;
+    background-color: transparent;
+    background-image: none;
+    border: 0;
+    box-shadow: none;
+}
+
+.tuxdroid entry > text > selection,
+.tuxdroid spinbutton > text > selection,
+.tuxdroid textview text selection,
+.tuxdroid label selection {
+    color: var(--td-on-accent);
+    background-color: var(--td-accent);
+}
+
+.tuxdroid entry placeholder,
+.tuxdroid passwordentry placeholder {
+    color: var(--td-muted);
+}
+
+.tuxdroid entry.error,
+.tuxdroid spinbutton.error,
+.tuxdroid .td-invalid,
+.tuxdroid .td-destructive-error {
+    border-color: var(--td-error);
+    color: var(--td-error);
+}
+
+.tuxdroid button.destructive-action,
+.tuxdroid button.td-destructive {
+    color: var(--td-error);
+    border-color: var(--td-error);
+}
+
+.tuxdroid dropdown,
+.tuxdroid menubutton {
+    padding: 0;
+    border: 0;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+}
+
+.tuxdroid dropdown > button,
+.tuxdroid menubutton > button {
+    min-height: 26px;
+    padding: 0 6px 0 8px;
+}
+
+.tuxdroid dropdown arrow,
+.tuxdroid menubutton arrow {
+    min-width: 16px;
+    min-height: 16px;
+    margin-left: 4px;
+    margin-right: 4px;
+    color: inherit;
+}
+
+.tuxdroid spinbutton {
+    padding: 0;
+}
+
+.tuxdroid spinbutton > text {
+    padding: 0 8px;
+}
+
+.tuxdroid spinbutton > button {
+    min-width: 22px;
+    min-height: 26px;
+    padding: 0 3px;
+    border: 0;
+    border-left: 1px solid var(--td-control-border);
+    border-radius: 0;
+}
+
+.tuxdroid checkbutton {
+    min-height: 26px;
+    padding: 0;
+    color: var(--td-text);
+    background-image: none;
+    box-shadow: none;
+}
+
+.tuxdroid checkbutton check {
+    min-width: 14px;
+    min-height: 14px;
+    margin-right: 6px;
+    border: 1px solid var(--td-control-border);
+    border-radius: 2px;
+    background-color: var(--td-surface);
+    background-image: none;
+    box-shadow: none;
+}
+
+.tuxdroid checkbutton check:checked,
+.tuxdroid checkbutton check:indeterminate {
+    color: var(--td-on-accent);
+    background-color: var(--td-accent);
+    border-color: var(--td-accent);
+}
+
+.tuxdroid checkbutton check:disabled {
+    border-color: var(--td-muted);
+}
+
+.tuxdroid scale {
+    padding: 6px;
+}
+
+.tuxdroid scale trough {
+    min-height: 4px;
+    border-radius: 0;
+    border: 1px solid var(--td-control-border);
+    background-color: var(--td-meter-track);
+    background-image: none;
+    box-shadow: none;
+}
+
+.tuxdroid scale highlight {
+    border-radius: 0;
+    background-color: var(--td-accent);
+    background-image: none;
+}
+
+.tuxdroid scale slider {
+    min-width: 12px;
+    min-height: 16px;
+    border-radius: 2px;
+    border: 1px solid var(--td-control-border);
+    background-color: var(--td-surface);
+    background-image: none;
+    box-shadow: none;
+}
+
+.tuxdroid .td-navigation {
+    min-height: 42px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--td-border);
+    border-radius: 0;
+    background-color: var(--td-nav);
+    background-image: none;
+}
+
+.tuxdroid .td-tabs,
+.tuxdroid .td-settings-tabs {
+    background-color: var(--td-nav);
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.tuxdroid .td-tabs button,
+.tuxdroid .td-settings-tabs button {
+    min-width: 86px;
+    min-height: 34px;
+    margin: 0;
+    padding: 0 8px;
+    color: var(--td-text);
+    background-color: var(--td-nav);
+    background-image: none;
+    border: 0;
+    border-top: 1px solid var(--td-border);
+    border-right: 1px solid var(--td-border);
+    border-radius: 0;
+    box-shadow: none;
+    font-weight: 400;
+}
+
+.tuxdroid .td-tabs button:first-child,
+.tuxdroid .td-settings-tabs button:first-child {
+    border-left: 1px solid var(--td-border);
+}
+
+.tuxdroid .td-settings-tabs button {
+    min-height: 28px;
+    min-width: 68px;
+    border-bottom: 1px solid var(--td-border);
+}
+
+.tuxdroid .td-tabs button:hover,
+.tuxdroid .td-settings-tabs button:hover {
+    background-color: var(--td-hover);
+}
+
+.tuxdroid .td-tabs button:active,
+.tuxdroid .td-settings-tabs button:active {
+    background-color: var(--td-pressed);
+}
+
+.tuxdroid .td-tabs button:checked,
+.tuxdroid .td-settings-tabs button:checked {
+    color: var(--td-on-accent);
+    background-color: var(--td-accent);
+    border-color: var(--td-accent);
+    font-weight: 600;
+}
+
+.tuxdroid .td-tabs button:focus-visible,
+.tuxdroid .td-settings-tabs button:focus-visible {
+    outline-offset: -3px;
+}
+
+.tuxdroid .td-tabs button:checked:focus-visible,
+.tuxdroid .td-settings-tabs button:checked:focus-visible,
+.tuxdroid .td-primary-action:focus-visible {
+    outline-color: var(--td-on-accent);
+    outline-offset: -4px;
+}
+
+.tuxdroid .td-navigation-rail {
+    padding: 4px 0;
+    background-color: var(--td-nav);
+    border-right: 1px solid var(--td-border);
+}
+
+.tuxdroid .td-navigation-rail button {
+    min-height: 30px;
+    border: 0;
+    border-radius: 0;
+    background-color: transparent;
+}
+
+.tuxdroid .td-navigation-rail button:hover {
+    background-color: var(--td-hover);
+}
+
+.tuxdroid .td-navigation-rail button:checked {
+    color: var(--td-on-accent);
+    background-color: var(--td-accent);
+}
+
+.tuxdroid button.td-status {
+    min-width: 0;
+    min-height: 18px;
+    padding: 0 2px;
+    border: 0;
+    border-radius: 0;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    font-size: 0.96em;
+}
+
+.tuxdroid button.td-status:hover {
+    background-color: var(--td-hover);
+}
+
+.tuxdroid button.td-status:active {
+    background-color: var(--td-pressed);
+}
+
+.tuxdroid .td-status-value {
+    font-weight: 500;
+}
+
+.tuxdroid .td-status-dot {
+    min-width: 6px;
+    min-height: 6px;
+    border: 0;
+    border-radius: 3px;
+    background-color: currentColor;
+    background-image: none;
+    box-shadow: none;
+}
+
+.tuxdroid .td-tone-neutral {
+    color: var(--td-muted);
+}
+
+.tuxdroid .td-tone-info {
+    color: var(--td-info);
+}
+
+.tuxdroid .td-tone-success {
+    color: var(--td-success);
+}
+
+.tuxdroid .td-tone-warning {
+    color: var(--td-warning);
+}
+
+.tuxdroid .td-tone-error {
+    color: var(--td-error);
+}
+
+.tuxdroid .td-action-band {
+    min-height: 34px;
+    padding: 8px 12px 9px;
+    border-top: 1px solid var(--td-border);
+    border-radius: 0;
+    background-color: var(--td-bg);
+    background-image: none;
+}
+
+.tuxdroid .td-operation-message {
+    padding: 0;
+}
+
+.tuxdroid button.td-primary-action {
+    min-width: 144px;
+    min-height: 32px;
+    padding: 0 10px;
+    color: var(--td-on-accent);
+    background-color: var(--td-accent);
+    background-image: none;
+    border: 1px solid var(--td-accent);
+    border-radius: 2px;
+    box-shadow: none;
+    font-weight: 500;
+}
+
+.tuxdroid button.td-primary-action:hover {
+    background-color: var(--td-accent-hover);
+    border-color: var(--td-accent-hover);
+}
+
+.tuxdroid button.td-primary-action:active {
+    background-color: var(--td-accent-pressed);
+    border-color: var(--td-accent-pressed);
+}
+
+.tuxdroid button.td-primary-action:disabled {
+    color: var(--td-muted);
+    background-color: var(--td-surface);
+    border-color: var(--td-control-border);
+    opacity: 1;
+}
+
+.tuxdroid .td-output-strip {
+    padding: 6px 12px;
+    background-color: var(--td-bg);
+    border-top: 1px solid var(--td-border);
+    border-radius: 0;
+}
+
+.tuxdroid .td-output-name {
+    color: var(--td-text);
+    background-color: transparent;
+    border: 0;
+    padding: 0;
+}
+
+.tuxdroid .td-output-row {
+    min-height: 28px;
+}
+
+.tuxdroid .td-output-strip button.td-copy,
+.tuxdroid button.td-compact {
+    min-height: 24px;
+    min-width: 34px;
+    padding: 0 6px;
+    font-size: 0.95em;
+}
+
+.tuxdroid .td-panel,
+.tuxdroid .td-inspector,
+.tuxdroid .td-section,
+.tuxdroid frame.td-frame {
+    background-color: var(--td-bg);
+    background-image: none;
+    border: 1px solid var(--td-border);
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.tuxdroid .td-inspector {
+    padding: 10px;
+}
+
+.tuxdroid .td-inspector-section {
+    padding: 8px 0;
+    border-top: 1px solid var(--td-border);
+}
+
+.tuxdroid .td-inspector-section:first-child {
+    border-top: 0;
+    padding-top: 0;
+}
+
+.tuxdroid .td-field-row {
+    min-height: 28px;
+}
+
+.tuxdroid .td-selection-toolbar {
+    padding: 0 0 8px;
+}
+
+.tuxdroid .td-disclosure,
+.tuxdroid expander > title {
+    padding: 4px 0;
+    color: var(--td-text);
+    font-weight: 500;
+}
+
+.tuxdroid expander > title:focus-visible {
+    outline: 2px solid var(--td-focus);
+    outline-offset: 1px;
+}
+
+.tuxdroid .td-device-chooser > button {
+    min-height: 28px;
+}
+
+.tuxdroid popover > contents,
+.tuxdroid .td-device-popover > contents,
+.tuxdroid .td-zoom-popover > contents,
+.tuxdroid .td-pair-popover > contents {
+    color: var(--td-text);
+    background-color: var(--td-surface);
+    background-image: none;
+    border: 1px solid var(--td-control-border);
+    border-radius: 2px;
+    padding: 8px;
+    box-shadow: none;
+}
+
+.tuxdroid popover > arrow {
+    color: var(--td-surface);
+    background-color: var(--td-surface);
+    border-color: var(--td-control-border);
+    box-shadow: none;
+}
+
+.tuxdroid .td-device-popover .td-section-title,
+.tuxdroid .td-pair-popover .td-section-title {
+    padding: 4px 6px;
+}
+
+.tuxdroid .td-device-row {
+    min-height: 30px;
+    padding: 2px 6px;
+}
+
+.tuxdroid .td-wireless-row {
+    min-height: 36px;
+    padding: 2px 6px;
+}
+
+.tuxdroid .td-device-action {
+    min-height: 28px;
+    border: 0;
+    background-color: transparent;
+}
+
+.tuxdroid .td-device-action:hover {
+    background-color: var(--td-hover);
+}
+
+.tuxdroid .td-qr {
+    background-color: #FFFFFF;
+    color: #000000;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.tuxdroid .td-preview,
+.tuxdroid .td-preview-canvas,
+.tuxdroid .td-preview-placeholder {
+    background-color: var(--td-preview);
+    background-image: none;
+    color: var(--td-preview-text);
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.tuxdroid .td-preview {
+    border: 1px solid var(--td-border);
+}
+
+.tuxdroid .td-preview-placeholder {
+    padding: 12px;
+}
+
+.tuxdroid .td-preview-title {
+    font-weight: 600;
+    color: var(--td-preview-text);
+}
+
+.tuxdroid .td-preview-hud {
+    padding: 4px;
+    background-color: var(--td-surface);
+    background-image: none;
+    color: var(--td-text);
+    border: 1px solid var(--td-control-border);
+    border-radius: 2px;
+    box-shadow: none;
+    font-weight: 500;
+}
+
+.tuxdroid .td-preview-hud button {
+    min-width: 22px;
+    min-height: 24px;
+    padding: 0 6px;
+}
+
+.tuxdroid .td-preview-hud .td-zoom-value > button {
+    min-width: 62px;
+}
+
+.tuxdroid .td-zoom-popover scale {
+    min-width: 144px;
+}
+
+.tuxdroid levelbar trough,
+.tuxdroid .td-audio-meter trough {
+    min-height: 8px;
+    background-color: var(--td-meter-track);
+    background-image: none;
+    border: 1px solid var(--td-control-border);
+    border-radius: 0;
+    box-shadow: none;
+    padding: 0;
+}
+
+.tuxdroid levelbar block {
+    min-height: 8px;
+    min-width: 1px;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    background-image: none;
+    box-shadow: none;
+}
+
+.tuxdroid levelbar block.empty {
+    background-color: var(--td-meter-track);
+}
+
+.tuxdroid levelbar block.filled,
+.tuxdroid levelbar block.filled.low {
+    background-color: var(--td-success);
+}
+
+.tuxdroid levelbar block.filled.high {
+    background-color: var(--td-warning);
+}
+
+.tuxdroid levelbar block.filled.full {
+    background-color: var(--td-error);
+}
+
+.tuxdroid .td-meter-value {
+    min-width: 64px;
+    font-size: 0.95em;
+}
+
+.tuxdroid list,
+.tuxdroid listview,
+.tuxdroid columnview,
+.tuxdroid .td-diagnostics-table,
+.tuxdroid .td-device-table {
+    color: var(--td-text);
+    background-color: var(--td-surface);
+    background-image: none;
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.tuxdroid columnview,
+.tuxdroid .td-diagnostics-table,
+.tuxdroid .td-device-table {
+    border: 1px solid var(--td-border);
+}
+
+.tuxdroid columnview > header,
+.tuxdroid columnview > header > button {
+    min-height: 28px;
+    padding: 0 6px;
+    color: var(--td-text);
+    font-weight: 600;
+    background-color: var(--td-nav);
+    background-image: none;
+    border: 0;
+    border-right: 1px solid var(--td-border);
+    border-bottom: 1px solid var(--td-border);
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.tuxdroid list > row,
+.tuxdroid listview > row,
+.tuxdroid columnview row {
+    min-height: 30px;
+    padding: 0 4px;
+    color: var(--td-text);
+    background-color: var(--td-surface);
+    background-image: none;
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.tuxdroid columnview cell {
+    padding: 0 6px;
+}
+
+.tuxdroid list > row:hover,
+.tuxdroid listview > row:hover,
+.tuxdroid columnview row:hover {
+    background-color: var(--td-hover);
+}
+
+.tuxdroid list > row:selected,
+.tuxdroid listview > row:selected,
+.tuxdroid columnview row:selected,
+.tuxdroid .td-selected {
+    color: var(--td-on-accent);
+    background-color: var(--td-accent);
+}
+
+.tuxdroid row:selected label,
+.tuxdroid row:selected .td-secondary,
+.tuxdroid row:selected .td-status-category,
+.tuxdroid row:selected .td-status-value,
+.tuxdroid row:selected .td-status-dot {
+    color: var(--td-on-accent);
+}
+
+.tuxdroid row:selected:focus-visible {
+    outline: 2px solid var(--td-on-accent);
+    outline-offset: -3px;
+}
+
+.tuxdroid .td-diagnostics-log,
+.tuxdroid .td-diagnostics-log text {
+    font-family: monospace;
+    font-size: 0.95em;
+    color: var(--td-text);
+    background-color: var(--td-surface);
+    background-image: none;
+    border-radius: 0;
+    box-shadow: none;
+}
+
+.tuxdroid .td-diagnostics-log {
+    border: 1px solid var(--td-border);
+    padding: 6px;
+}
+
+.tuxdroid .td-diagnostics-actions {
+    padding: 6px 0 0;
+}
+
+.tuxdroid paned > separator {
+    min-width: 1px;
+    min-height: 1px;
+    background-color: var(--td-border);
+    background-image: none;
+    border: 0;
+    box-shadow: none;
+}
+
+.tuxdroid.td-high-contrast button:disabled,
+.tuxdroid.td-high-contrast entry:disabled,
+.tuxdroid.td-high-contrast dropdown:disabled > button {
+    border-style: dashed;
+    border-color: var(--td-control-border);
+    color: var(--td-muted);
+}
+
+.tuxdroid.td-high-contrast button:hover:not(:disabled),
+.tuxdroid.td-high-contrast .td-tabs button:hover,
+.tuxdroid.td-high-contrast .td-settings-tabs button:hover {
+    background-color: var(--td-text);
+    color: var(--td-bg);
+}
+
+.tuxdroid.td-high-contrast button:active:not(:disabled),
+.tuxdroid.td-high-contrast button:checked:not(:disabled),
+.tuxdroid.td-high-contrast button.td-primary-action:not(:disabled),
+.tuxdroid.td-high-contrast row:selected {
+    color: var(--td-on-accent);
+    background-color: var(--td-accent);
+    border-color: var(--td-control-border);
+}
+
+.tuxdroid.td-high-contrast .td-status:hover label,
+.tuxdroid.td-high-contrast .td-status:hover .td-status-dot {
+    color: var(--td-bg);
+}

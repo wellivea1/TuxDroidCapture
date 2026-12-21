@@ -1,0 +1,1394 @@
+#include "ui_internal.h"
+
+#include <math.h>
+#include <string.h>
+
+typedef struct CapturePage {
+    TdcUiApp *app;
+
+    GtkWidget *camera_toggle;
+    GtkWidget *screen_toggle;
+    GtkWidget *profile_controls;
+    GtkWidget *camera_group;
+    GtkWidget *display_group;
+    GtkWidget *orientation_group;
+    GtkWidget *privacy;
+    GtkWidget *custom;
+    GtkWidget *dimensions;
+    GtkWidget *automatic_size;
+    GtkWidget *width;
+    GtkWidget *height;
+    GtkWidget *zoom_group;
+    GtkWidget *audio_details;
+    GtkWidget *mute_hint;
+    GtkWidget *meter;
+    GtkLabel *meter_text;
+    GtkWidget *restart_badge;
+    GtkWidget *next_badge;
+    GtkWidget *invalid_badge;
+    GtkWidget *fields[TDC_SETTING_COUNT];
+
+    TdcCameraRef cameras[TDC_MAX_CAMERAS + 2u];
+    guint camera_count;
+    uint32_t displays[TDC_MAX_DISPLAYS + 1u];
+    guint display_count;
+    TdcVideoCodec codecs[5];
+    guint codec_count;
+    char encoders[TDC_MAX_ENCODERS + 2u][TDC_ENCODER_NAME_MAX];
+    guint encoder_count;
+
+    TdcSize last_size;
+    TdcVideoSource last_source;
+    TdcTransportSelection last_device;
+    bool initialized;
+    double displayed_peak;
+    gint64 peak_hold_until;
+    gint64 meter_updated;
+    uint64_t last_sample;
+    bool meter_valid;
+} CapturePage;
+
+static const char *const capture_presets[] = {
+    "Auto", "720p30", "1080p30", "1080p60", "4K30", "Custom", NULL
+};
+
+static const char *const capture_orientations[] = {
+    "Follow phone", "0°", "90°", "180°", "270°", NULL
+};
+
+static const char *const capture_audio_sources[] = {
+    "Off", "Phone microphone", NULL
+};
+
+static const char *const capture_rotations[] = {
+    "0°", "90°", "180°", "270°", NULL
+};
+
+static const char *const capture_framings[] = {
+    "Fit", "Fill", NULL
+};
+
+static const TdcRotation capture_rotation_values[] = {
+    TDC_ROTATION_0, TDC_ROTATION_90, TDC_ROTATION_180, TDC_ROTATION_270
+};
+
+static const char *const capture_codec_names[] = {
+    "Auto", "H.264", "H.265", "AV1"
+};
+
+static GtkWidget *capture_label(const char *text)
+{
+    GtkWidget *label = gtk_label_new(text);
+
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    return label;
+}
+
+static GtkWidget *capture_note(const char *text)
+{
+    GtkWidget *label = capture_label(text);
+
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 36);
+    gtk_widget_add_css_class(label, "dim-label");
+    gtk_widget_add_css_class(label, "td-muted");
+    return label;
+}
+
+static GtkWidget *capture_heading(const char *text)
+{
+    GtkWidget *label = capture_label(text);
+
+    gtk_widget_add_css_class(label, "heading");
+    gtk_widget_add_css_class(label, "td-section-title");
+    return label;
+}
+
+static void capture_separator(GtkWidget *box)
+{
+    gtk_box_append(GTK_BOX(box),
+                   gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+}
+
+static GtkWidget *capture_badge(const char *text, TdcStatusTone tone)
+{
+    GtkWidget *label = capture_label(text);
+
+    gtk_widget_add_css_class(label, "td-badge");
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 36);
+    tdc_ui_set_tone(label, tone);
+    return label;
+}
+
+static GtkWidget *capture_field(GtkWidget *parent,
+                                const char *name,
+                                GtkWidget *control,
+                                TdcSetting setting)
+{
+    GtkWidget *group = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *label = capture_label(name);
+    GtkWidget *timing = NULL;
+
+    switch (tdc_setting_timing(setting)) {
+    case TDC_TIMING_LIVE:
+        timing = capture_badge("Live", TDC_TONE_INFO);
+        break;
+    case TDC_TIMING_RESTART:
+        timing = capture_badge("Restart", TDC_TONE_WARNING);
+        break;
+    case TDC_TIMING_NEXT_START:
+        timing = capture_badge("Next start", TDC_TONE_NEUTRAL);
+        break;
+    default:
+        break;
+    }
+
+    gtk_widget_set_hexpand(label, TRUE);
+    gtk_box_append(GTK_BOX(header), label);
+    if (timing != NULL) {
+        gtk_box_append(GTK_BOX(header), timing);
+    }
+
+    gtk_widget_set_hexpand(control, TRUE);
+    tdc_ui_set_accessible_name(control, name);
+    gtk_box_append(GTK_BOX(group), header);
+    gtk_box_append(GTK_BOX(group), control);
+    gtk_box_append(GTK_BOX(parent), group);
+    return group;
+}
+
+static GtkWidget *capture_check_row(GtkWidget *parent,
+                                    GtkWidget *check,
+                                    TdcSetting setting)
+{
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *timing;
+    bool live = tdc_setting_timing(setting) == TDC_TIMING_LIVE;
+
+    timing = capture_badge(live ? "Live" : "Restart",
+                           live ? TDC_TONE_INFO : TDC_TONE_WARNING);
+    gtk_widget_set_hexpand(check, TRUE);
+    gtk_box_append(GTK_BOX(box), check);
+    gtk_box_append(GTK_BOX(box), timing);
+    gtk_box_append(GTK_BOX(parent), box);
+    return box;
+}
+
+static TdcError capture_patch(CapturePage *page,
+                              TdcSetting setting,
+                              TdcSettingValue value)
+{
+    TdcCommand cmd = {0};
+    TdcError error;
+
+    if (page->app->syncing || page->app->closing) {
+        return TDC_ERR_INVALID_STATE;
+    }
+
+    cmd.kind = TDC_CMD_PATCH_SETTING;
+    cmd.issued_at_us = (uint64_t)g_get_monotonic_time();
+    cmd.data.patch.setting = setting;
+    cmd.data.patch.value = value;
+    error = tdc_ui_dispatch(page->app, &cmd);
+
+    if (error != TDC_OK) {
+        tdc_ui_notice(page->app, tdc_ui_error_label(error), TDC_TONE_ERROR);
+    }
+    return error;
+}
+
+static void capture_source_toggled(GtkToggleButton *button, gpointer data)
+{
+    CapturePage *page = data;
+    TdcSettingValue value = {0};
+
+    if (page->app->syncing || page->app->closing
+        || !gtk_toggle_button_get_active(button)) {
+        return;
+    }
+
+    value.video_source = GTK_WIDGET(button) == page->screen_toggle
+        ? TDC_SOURCE_SCREEN : TDC_SOURCE_CAMERA;
+    (void)capture_patch(page, TDC_SETTING_VIDEO_SOURCE, value);
+}
+
+static void capture_dropdown_changed(GObject *object,
+                                     GParamSpec *spec,
+                                     gpointer data)
+{
+    CapturePage *page = data;
+    TdcSetting setting;
+    TdcSettingValue value = {0};
+    guint selected;
+
+    (void)spec;
+
+    if (page->app->syncing || page->app->closing) {
+        return;
+    }
+
+    setting = (TdcSetting)GPOINTER_TO_UINT(
+        g_object_get_data(object, "td-setting"));
+    selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(object));
+    if (selected == GTK_INVALID_LIST_POSITION) {
+        return;
+    }
+
+    switch (setting) {
+    case TDC_SETTING_CAMERA:
+        if (selected >= page->camera_count) {
+            return;
+        }
+        value.camera = page->cameras[selected];
+
+        if (value.camera.kind == TDC_CAMERA_PHYSICAL) {
+            const TdcStateSnapshot *snap =
+                tdc_controller_snapshot(page->app->controller);
+            const TdcCaptureProfile *profile = &snap->profiles.draft.value;
+            bool reset = profile->kind == TDC_SOURCE_CAMERA
+                && profile->source.camera.hardware_zoom > 0.0
+                && profile->source.camera.hardware_zoom != 1.0;
+
+            if (reset) {
+                TdcSettingValue zoom = {0};
+
+                zoom.hardware_zoom = 1.0;
+                if (capture_patch(page, TDC_SETTING_HARDWARE_ZOOM, zoom)
+                    != TDC_OK) {
+                    return;
+                }
+            }
+        }
+        break;
+
+    case TDC_SETTING_DISPLAY:
+        if (selected >= page->display_count) {
+            return;
+        }
+        value.display_id = page->displays[selected];
+        break;
+
+    case TDC_SETTING_PROFILE:
+        if (selected > TDC_PROFILE_CUSTOM) {
+            return;
+        }
+        value.profile = (TdcProfilePreset)selected;
+        break;
+
+    case TDC_SETTING_ORIENTATION:
+        if (selected > TDC_ORIENTATION_270) {
+            return;
+        }
+        value.orientation = (TdcOrientation)selected;
+        break;
+
+    case TDC_SETTING_CODEC:
+        if (selected >= page->codec_count) {
+            return;
+        }
+        value.codec = page->codecs[selected];
+        break;
+
+    case TDC_SETTING_ENCODER:
+        if (selected >= page->encoder_count) {
+            return;
+        }
+        g_strlcpy(value.encoder, page->encoders[selected],
+                  sizeof value.encoder);
+        break;
+
+    case TDC_SETTING_AUDIO_SOURCE:
+        if (selected > TDC_AUDIO_PHONE_MIC) {
+            return;
+        }
+        value.audio_source = (TdcAudioSource)selected;
+        break;
+
+    case TDC_SETTING_OUTPUT_ROTATION:
+        if (selected >= G_N_ELEMENTS(capture_rotation_values)) {
+            return;
+        }
+        value.rotation = capture_rotation_values[selected];
+        break;
+
+    case TDC_SETTING_FRAMING:
+        if (selected > TDC_FRAMING_FILL) {
+            return;
+        }
+        value.framing = (TdcFraming)selected;
+        break;
+
+    default:
+        return;
+    }
+
+    (void)capture_patch(page, setting, value);
+}
+
+static void capture_size_changed(CapturePage *page)
+{
+    TdcSettingValue value = {0};
+
+    if (page->app->syncing || page->app->closing) {
+        return;
+    }
+
+    if (!gtk_check_button_get_active(
+            GTK_CHECK_BUTTON(page->automatic_size))) {
+        value.size.width = (uint32_t)gtk_spin_button_get_value_as_int(
+            GTK_SPIN_BUTTON(page->width));
+        value.size.height = (uint32_t)gtk_spin_button_get_value_as_int(
+            GTK_SPIN_BUTTON(page->height));
+        page->last_size = value.size;
+    }
+
+    (void)capture_patch(page, TDC_SETTING_SIZE, value);
+}
+
+static void capture_spin_changed(GtkSpinButton *spin, gpointer data)
+{
+    CapturePage *page = data;
+    TdcSetting setting;
+    TdcSettingValue value = {0};
+
+    if (page->app->syncing || page->app->closing) {
+        return;
+    }
+
+    setting = (TdcSetting)GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(spin), "td-setting"));
+
+    switch (setting) {
+    case TDC_SETTING_SIZE:
+        capture_size_changed(page);
+        return;
+
+    case TDC_SETTING_FPS:
+        value.fps = (uint32_t)gtk_spin_button_get_value_as_int(spin);
+        break;
+
+    case TDC_SETTING_HARDWARE_ZOOM:
+        value.hardware_zoom = gtk_spin_button_get_value(spin);
+        break;
+
+    case TDC_SETTING_BITRATE: {
+        double bps = gtk_spin_button_get_value(spin) * 1000000.0;
+
+        value.bitrate_bps = bps >= (double)UINT32_MAX
+            ? UINT32_MAX : (uint32_t)(bps + 0.5);
+        break;
+    }
+
+    default:
+        return;
+    }
+
+    (void)capture_patch(page, setting, value);
+}
+
+static void capture_check_changed(GtkCheckButton *check, gpointer data)
+{
+    CapturePage *page = data;
+    TdcSetting setting;
+    TdcSettingValue value = {0};
+
+    if (page->app->syncing || page->app->closing) {
+        return;
+    }
+
+    if (GTK_WIDGET(check) == page->automatic_size) {
+        capture_size_changed(page);
+        return;
+    }
+
+    setting = (TdcSetting)GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(check), "td-setting"));
+    if (setting != TDC_SETTING_MIRROR
+        && setting != TDC_SETTING_MUTE_OUTPUT) {
+        return;
+    }
+
+    value.bool_value = gtk_check_button_get_active(check);
+    (void)capture_patch(page, setting, value);
+}
+
+static void capture_action_clicked(GtkButton *button, gpointer data)
+{
+    CapturePage *page = data;
+    TdcCommand cmd = {0};
+    TdcError error;
+
+    if (page->app->syncing || page->app->closing) {
+        return;
+    }
+
+    cmd.kind = (TdcCommandKind)GPOINTER_TO_UINT(
+        g_object_get_data(G_OBJECT(button), "td-command"));
+    cmd.issued_at_us = (uint64_t)g_get_monotonic_time();
+    error = tdc_ui_dispatch(page->app, &cmd);
+
+    if (error != TDC_OK) {
+        tdc_ui_notice(page->app, tdc_ui_error_label(error), TDC_TONE_ERROR);
+    }
+}
+
+static GtkWidget *capture_dropdown(CapturePage *page,
+                                   TdcSetting setting,
+                                   const char *const *strings)
+{
+    GtkStringList *model = gtk_string_list_new(strings);
+    GtkWidget *drop = gtk_drop_down_new(G_LIST_MODEL(model), NULL);
+
+    page->fields[setting] = drop;
+    g_object_set_data(G_OBJECT(drop), "td-setting",
+                      GUINT_TO_POINTER((guint)setting));
+    g_signal_connect(drop, "notify::selected",
+                     G_CALLBACK(capture_dropdown_changed), page);
+    return drop;
+}
+
+static GtkWidget *capture_spin(CapturePage *page,
+                               TdcSetting setting,
+                               double minimum,
+                               double maximum,
+                               double step,
+                               guint digits)
+{
+    GtkWidget *spin = gtk_spin_button_new_with_range(minimum, maximum, step);
+
+    if (setting != TDC_SETTING_SIZE) {
+        page->fields[setting] = spin;
+    }
+
+    gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(spin), TRUE);
+    gtk_spin_button_set_digits(GTK_SPIN_BUTTON(spin), digits);
+    gtk_spin_button_set_update_policy(GTK_SPIN_BUTTON(spin),
+                                      GTK_UPDATE_IF_VALID);
+    gtk_editable_set_width_chars(GTK_EDITABLE(spin), 5);
+    gtk_editable_set_max_width_chars(GTK_EDITABLE(spin), 10);
+    g_object_set_data(G_OBJECT(spin), "td-setting",
+                      GUINT_TO_POINTER((guint)setting));
+    g_signal_connect(spin, "value-changed",
+                     G_CALLBACK(capture_spin_changed), page);
+    return spin;
+}
+
+static GtkWidget *capture_check(CapturePage *page,
+                                TdcSetting setting,
+                                const char *text)
+{
+    GtkWidget *check = gtk_check_button_new_with_label(text);
+
+    page->fields[setting] = check;
+    g_object_set_data(G_OBJECT(check), "td-setting",
+                      GUINT_TO_POINTER((guint)setting));
+    g_signal_connect(check, "toggled",
+                     G_CALLBACK(capture_check_changed), page);
+    return check;
+}
+
+static GtkWidget *capture_action(CapturePage *page,
+                                 TdcCommandKind kind,
+                                 const char *text,
+                                 const char *icon)
+{
+    GtkWidget *button = icon != NULL
+        ? gtk_button_new_from_icon_name(icon)
+        : gtk_button_new_with_label(text);
+
+    gtk_widget_set_tooltip_text(button, text);
+    tdc_ui_set_accessible_name(button, text);
+    g_object_set_data(G_OBJECT(button), "td-command",
+                      GUINT_TO_POINTER((guint)kind));
+    g_signal_connect(button, "clicked",
+                     G_CALLBACK(capture_action_clicked), page);
+    return button;
+}
+
+static void capture_build_custom(CapturePage *page, GtkWidget *parent)
+{
+    GtkWidget *custom = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *dimensions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *fps;
+
+    page->custom = custom;
+    page->dimensions = dimensions;
+    page->automatic_size = gtk_check_button_new_with_label("Automatic size");
+    page->width = capture_spin(page, TDC_SETTING_SIZE,
+                               TDC_CONFIG_WIDTH_MIN, TDC_CONFIG_WIDTH_MAX,
+                               1.0, 0);
+    page->height = capture_spin(page, TDC_SETTING_SIZE,
+                                TDC_CONFIG_HEIGHT_MIN, TDC_CONFIG_HEIGHT_MAX,
+                                1.0, 0);
+
+    gtk_box_set_homogeneous(GTK_BOX(dimensions), TRUE);
+    capture_field(dimensions, "Width", page->width, TDC_SETTING_NONE);
+    capture_field(dimensions, "Height", page->height, TDC_SETTING_NONE);
+
+    gtk_box_append(GTK_BOX(custom), page->automatic_size);
+    gtk_box_append(GTK_BOX(custom), dimensions);
+
+    fps = capture_spin(page, TDC_SETTING_FPS, 0.0,
+                       TDC_CONFIG_FPS_MAX, 1.0, 0);
+    capture_field(custom, "Frame rate (FPS)", fps, TDC_SETTING_FPS);
+    gtk_widget_set_tooltip_text(fps, "Use 0 for automatic frame rate.");
+    gtk_box_append(GTK_BOX(custom),
+                   capture_note("A frame rate of 0 uses automatic negotiation."));
+
+    g_signal_connect(page->automatic_size, "toggled",
+                     G_CALLBACK(capture_check_changed), page);
+    gtk_widget_set_visible(custom, FALSE);
+    gtk_box_append(GTK_BOX(parent), custom);
+}
+
+static void capture_build_source(CapturePage *page, GtkWidget *inspector)
+{
+    GtkWidget *source = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *camera;
+    GtkWidget *display;
+    GtkWidget *profile;
+    GtkWidget *orientation;
+
+    page->profile_controls = source;
+    gtk_box_append(GTK_BOX(inspector), capture_heading("Source settings"));
+
+    page->restart_badge = capture_badge("Applying changes…",
+                                        TDC_TONE_WARNING);
+    page->next_badge = capture_badge("Changes apply at next start",
+                                     TDC_TONE_NEUTRAL);
+    page->invalid_badge = capture_badge("Invalid profile", TDC_TONE_ERROR);
+
+    gtk_widget_set_visible(page->restart_badge, FALSE);
+    gtk_widget_set_visible(page->next_badge, FALSE);
+    gtk_widget_set_visible(page->invalid_badge, FALSE);
+    gtk_box_append(GTK_BOX(inspector), page->restart_badge);
+    gtk_box_append(GTK_BOX(inspector), page->next_badge);
+    gtk_box_append(GTK_BOX(inspector), page->invalid_badge);
+    gtk_box_append(GTK_BOX(inspector), source);
+
+    camera = capture_dropdown(page, TDC_SETTING_CAMERA, NULL);
+    display = capture_dropdown(page, TDC_SETTING_DISPLAY, NULL);
+    profile = capture_dropdown(page, TDC_SETTING_PROFILE, capture_presets);
+    orientation = capture_dropdown(page, TDC_SETTING_ORIENTATION,
+                                   capture_orientations);
+
+    page->camera_group = capture_field(source, "Camera", camera,
+                                        TDC_SETTING_CAMERA);
+    page->display_group = capture_field(source, "Display", display,
+                                         TDC_SETTING_DISPLAY);
+    page->privacy = capture_note(
+        "The entire phone display, including notifications, can be captured.");
+    gtk_box_append(GTK_BOX(source), page->privacy);
+    capture_field(source, "Profile", profile, TDC_SETTING_PROFILE);
+    capture_build_custom(page, source);
+    page->orientation_group = capture_field(source, "Orientation",
+                                            orientation,
+                                            TDC_SETTING_ORIENTATION);
+
+    gtk_widget_set_visible(page->display_group, FALSE);
+    gtk_widget_set_visible(page->orientation_group, FALSE);
+    gtk_widget_set_visible(page->privacy, FALSE);
+}
+
+static void capture_build_audio(CapturePage *page, GtkWidget *inspector)
+{
+    GtkWidget *source;
+    GtkWidget *details = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    GtkWidget *level = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *mute;
+
+    capture_separator(inspector);
+    gtk_box_append(GTK_BOX(inspector), capture_heading("Audio"));
+
+    source = capture_dropdown(page, TDC_SETTING_AUDIO_SOURCE,
+                              capture_audio_sources);
+    capture_field(inspector, "Source", source, TDC_SETTING_AUDIO_SOURCE);
+
+    page->audio_details = details;
+    page->meter = gtk_level_bar_new_for_interval(0.0, 60.0);
+    page->meter_text = GTK_LABEL(capture_label("—"));
+    gtk_widget_set_hexpand(page->meter, TRUE);
+    gtk_widget_set_valign(page->meter, GTK_ALIGN_CENTER);
+    gtk_widget_set_size_request(GTK_WIDGET(page->meter_text), 82, -1);
+    gtk_label_set_xalign(page->meter_text, 1.0f);
+    gtk_level_bar_add_offset_value(GTK_LEVEL_BAR(page->meter),
+                                   GTK_LEVEL_BAR_OFFSET_LOW, 48.0);
+    gtk_level_bar_add_offset_value(GTK_LEVEL_BAR(page->meter),
+                                   GTK_LEVEL_BAR_OFFSET_HIGH, 57.0);
+    gtk_level_bar_add_offset_value(GTK_LEVEL_BAR(page->meter),
+                                   GTK_LEVEL_BAR_OFFSET_FULL, 60.0);
+    gtk_widget_add_css_class(page->meter, "td-meter");
+    tdc_ui_set_accessible_name(page->meter,
+                               "Phone microphone input level before mute");
+
+    gtk_box_append(GTK_BOX(details), capture_label("Input level"));
+    gtk_box_append(GTK_BOX(level), page->meter);
+    gtk_box_append(GTK_BOX(level), GTK_WIDGET(page->meter_text));
+    gtk_box_append(GTK_BOX(details), level);
+
+    mute = capture_check(page, TDC_SETTING_MUTE_OUTPUT, "Mute output");
+    page->app->mute_toggle = GTK_CHECK_BUTTON(mute);
+    capture_check_row(details, mute, TDC_SETTING_MUTE_OUTPUT);
+    page->mute_hint = capture_note("Phone microphone is still active.");
+    gtk_box_append(GTK_BOX(details), page->mute_hint);
+    gtk_widget_set_visible(details, FALSE);
+    gtk_box_append(GTK_BOX(inspector), details);
+}
+
+static void capture_build_transform(CapturePage *page, GtkWidget *inspector)
+{
+    GtkWidget *rotation;
+    GtkWidget *framing;
+    GtkWidget *mirror;
+    GtkWidget *reset;
+
+    capture_separator(inspector);
+    gtk_box_append(GTK_BOX(inspector), capture_heading("Live Transform"));
+
+    rotation = capture_dropdown(page, TDC_SETTING_OUTPUT_ROTATION,
+                                capture_rotations);
+    framing = capture_dropdown(page, TDC_SETTING_FRAMING, capture_framings);
+    mirror = capture_check(page, TDC_SETTING_MIRROR, "Horizontal Mirror");
+
+    capture_field(inspector, "Rotation", rotation, TDC_SETTING_OUTPUT_ROTATION);
+    capture_field(inspector, "Framing", framing, TDC_SETTING_FRAMING);
+    capture_check_row(inspector, mirror, TDC_SETTING_MIRROR);
+
+    gtk_widget_set_tooltip_text(framing,
+                                "Fit preserves all content. Fill crops to "
+                                "cover the output canvas.");
+    reset = capture_action(page, TDC_CMD_RESET_VIEW, "Reset View", NULL);
+    gtk_widget_set_halign(reset, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(inspector), reset);
+}
+
+static void capture_build_advanced(CapturePage *page, GtkWidget *inspector)
+{
+    GtkWidget *expander = gtk_expander_new("Advanced");
+    GtkWidget *advanced = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *codec = capture_dropdown(page, TDC_SETTING_CODEC, NULL);
+    GtkWidget *bitrate = capture_spin(page, TDC_SETTING_BITRATE, 0.0,
+                                     (double)UINT32_MAX / 1000000.0,
+                                     0.25, 3);
+    GtkWidget *encoder = capture_dropdown(page, TDC_SETTING_ENCODER, NULL);
+    GtkWidget *zoom = capture_spin(page, TDC_SETTING_HARDWARE_ZOOM,
+                                  1.0, 2.0, 0.05, 2);
+
+    capture_separator(inspector);
+    gtk_widget_set_margin_top(advanced, 10);
+    capture_field(advanced, "Video codec", codec, TDC_SETTING_CODEC);
+    capture_field(advanced, "Video bitrate (Mbps)", bitrate,
+                  TDC_SETTING_BITRATE);
+    gtk_widget_set_tooltip_text(bitrate, "Use 0 for automatic bitrate.");
+    capture_field(advanced, "Encoder", encoder, TDC_SETTING_ENCODER);
+    page->zoom_group = capture_field(advanced, "Camera zoom", zoom,
+                                     TDC_SETTING_HARDWARE_ZOOM);
+    gtk_widget_set_tooltip_text(
+        zoom, "Changes the phone camera's zoom before encoding.");
+    gtk_widget_set_visible(page->zoom_group, FALSE);
+    gtk_expander_set_child(GTK_EXPANDER(expander), advanced);
+    gtk_box_append(GTK_BOX(inspector), expander);
+}
+
+static GtkWidget *capture_build_toolbar(CapturePage *page)
+{
+    TdcUiApp *app = page->app;
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *toggle = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    GtkWidget *refresh;
+
+    gtk_widget_add_css_class(toolbar, "td-toolbar");
+    gtk_widget_add_css_class(toggle, "linked");
+    gtk_widget_add_css_class(toggle, "td-source-toggle");
+
+    page->camera_toggle = gtk_toggle_button_new_with_label("Camera");
+    page->screen_toggle = gtk_toggle_button_new_with_label("Screen");
+    gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(page->screen_toggle),
+                                GTK_TOGGLE_BUTTON(page->camera_toggle));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(page->camera_toggle),
+                                 TRUE);
+    gtk_box_append(GTK_BOX(toggle), page->camera_toggle);
+    gtk_box_append(GTK_BOX(toggle), page->screen_toggle);
+    app->video_source = toggle;
+    tdc_ui_set_accessible_name(toggle, "Video source");
+    tdc_ui_set_accessible_name(page->camera_toggle, "Phone camera");
+    tdc_ui_set_accessible_name(page->screen_toggle, "Phone screen");
+    gtk_widget_set_tooltip_text(
+        page->screen_toggle,
+        "The entire phone display, including notifications, can be captured.");
+
+    g_signal_connect(page->camera_toggle, "toggled",
+                     G_CALLBACK(capture_source_toggled), page);
+    g_signal_connect(page->screen_toggle, "toggled",
+                     G_CALLBACK(capture_source_toggled), page);
+
+    refresh = capture_action(page, TDC_CMD_REFRESH_DEVICES,
+                             "Refresh devices", "view-refresh-symbolic");
+    gtk_button_set_has_frame(GTK_BUTTON(refresh), FALSE);
+    gtk_widget_add_css_class(refresh, "flat");
+
+    gtk_box_append(GTK_BOX(toolbar), capture_label("Device"));
+    gtk_box_append(GTK_BOX(toolbar), app->device_chooser);
+    gtk_box_append(GTK_BOX(toolbar), capture_label("Video source"));
+    gtk_box_append(GTK_BOX(toolbar), toggle);
+    gtk_box_append(GTK_BOX(toolbar), refresh);
+
+    return toolbar;
+}
+
+GtkWidget *tdc_ui_capture_page_create(TdcUiApp *app)
+{
+    CapturePage *page = g_new0(CapturePage, 1);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *workspace = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *left = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    GtkWidget *inspector = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+
+    page->app = app;
+    page->last_size = (TdcSize){1920u, 1080u};
+    page->displayed_peak = -60.0;
+    g_object_set_data_full(G_OBJECT(root), "td-capture-page", page, g_free);
+
+    gtk_widget_add_css_class(root, "td-page");
+    gtk_widget_add_css_class(root, "td-capture-page");
+    gtk_widget_set_margin_start(root, 12);
+    gtk_widget_set_margin_end(root, 12);
+    gtk_widget_set_margin_top(root, 12);
+    gtk_widget_set_margin_bottom(root, 12);
+
+    gtk_box_append(GTK_BOX(root), capture_build_toolbar(page));
+    gtk_widget_set_hexpand(workspace, TRUE);
+    gtk_widget_set_vexpand(workspace, TRUE);
+    gtk_widget_set_hexpand(left, TRUE);
+    gtk_widget_set_vexpand(left, TRUE);
+    gtk_widget_set_hexpand(app->preview_widget, TRUE);
+    gtk_widget_set_vexpand(app->preview_widget, TRUE);
+    gtk_box_append(GTK_BOX(left), app->preview_widget);
+    gtk_box_append(GTK_BOX(workspace), left);
+
+    gtk_widget_add_css_class(scroll, "td-inspector");
+    gtk_widget_set_hexpand(scroll, FALSE);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(scroll),
+                                               336);
+    gtk_scrolled_window_set_max_content_width(GTK_SCROLLED_WINDOW(scroll),
+                                               352);
+    gtk_scrolled_window_set_propagate_natural_width(
+        GTK_SCROLLED_WINDOW(scroll), FALSE);
+    gtk_widget_set_margin_end(inspector, 8);
+    gtk_widget_set_margin_bottom(inspector, 8);
+
+    capture_build_source(page, inspector);
+    capture_build_audio(page, inspector);
+    capture_build_transform(page, inspector);
+    capture_build_advanced(page, inspector);
+
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), inspector);
+    gtk_box_append(GTK_BOX(workspace), scroll);
+    gtk_box_append(GTK_BOX(root), workspace);
+
+    return root;
+}
+
+static GtkStringList *capture_model(GtkWidget *drop)
+{
+    return GTK_STRING_LIST(gtk_drop_down_get_model(GTK_DROP_DOWN(drop)));
+}
+
+static void capture_model_item(GtkStringList *model,
+                               guint index,
+                               const char *text)
+{
+    guint count = g_list_model_get_n_items(G_LIST_MODEL(model));
+
+    if (index == count) {
+        gtk_string_list_append(model, text);
+    } else if (index < count
+               && g_strcmp0(gtk_string_list_get_string(model, index),
+                            text) != 0) {
+        const char *replacement[] = {text, NULL};
+
+        gtk_string_list_splice(model, index, 1, replacement);
+    }
+}
+
+static void capture_model_finish(GtkWidget *drop, guint count, guint selected)
+{
+    GtkStringList *model = capture_model(drop);
+    guint old_count = g_list_model_get_n_items(G_LIST_MODEL(model));
+
+    if (old_count > count) {
+        gtk_string_list_splice(model, count, old_count - count, NULL);
+    }
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(drop), selected);
+}
+
+static const TdcCapabilities *capture_capabilities(
+    const TdcStateSnapshot *snap)
+{
+    if (!snap->has_selection || !snap->has_capabilities
+        || snap->capabilities.token.transport_key
+           != snap->selected.transport_key
+        || snap->capabilities.token.transport_incarnation
+           != snap->selected.transport_incarnation) {
+        return NULL;
+    }
+    return &snap->capabilities;
+}
+
+static void capture_sync_cameras(CapturePage *page,
+                                 const TdcCaptureProfile *profile,
+                                 const TdcCapabilities *caps)
+{
+    GtkWidget *drop = page->fields[TDC_SETTING_CAMERA];
+    GtkStringList *model = capture_model(drop);
+    const TdcCameraRef *requested = &profile->source.camera.camera;
+    const TdcCameraInfo *selected_info = NULL;
+    guint selected = GTK_INVALID_LIST_POSITION;
+    guint count = 0;
+
+    page->cameras[count] = (TdcCameraRef){.kind = TDC_CAMERA_AUTO};
+    capture_model_item(model, count, "Automatic");
+    if (requested->kind == TDC_CAMERA_AUTO) {
+        selected = count;
+    }
+    ++count;
+
+    if (caps != NULL) {
+        for (size_t i = 0; i < caps->camera_count; ++i) {
+            const TdcCameraInfo *info = &caps->cameras[i];
+            char label[TDC_LABEL_MAX] = {0};
+            char *fallback = NULL;
+
+            if (info->camera.kind == TDC_CAMERA_AUTO) {
+                if (requested->kind == TDC_CAMERA_AUTO) {
+                    selected_info = info;
+                }
+                continue;
+            }
+
+            if (info->camera.kind == TDC_CAMERA_PHYSICAL
+                && (!caps->physical_camera_extension
+                    || !info->physical_binding_supported)) {
+                continue;
+            }
+
+            if (tdc_device_profile_camera_label(info, label) != TDC_OK
+                || label[0] == '\0') {
+                if (info->camera.kind == TDC_CAMERA_PHYSICAL) {
+                    fallback = g_strdup_printf(
+                        "Camera %s · Physical ID %s",
+                        info->camera.camera_id, info->camera.physical_id);
+                } else {
+                    fallback = g_strdup_printf("Camera · ID %s",
+                                               info->camera.camera_id);
+                }
+            }
+
+            page->cameras[count] = info->camera;
+            capture_model_item(model, count,
+                               fallback != NULL ? fallback : label);
+            if (tdc_camera_ref_equal(requested, &info->camera)) {
+                selected = count;
+                selected_info = info;
+            }
+            ++count;
+            g_free(fallback);
+        }
+    }
+
+    page->camera_count = count;
+    if (selected == GTK_INVALID_LIST_POSITION) {
+        char *unavailable;
+
+        if (requested->kind == TDC_CAMERA_PHYSICAL) {
+            unavailable = g_strdup_printf("Unavailable · %s / %s",
+                                           requested->camera_id,
+                                           requested->physical_id);
+        } else {
+            unavailable = g_strdup_printf("Unavailable · ID %s",
+                                           requested->camera_id);
+        }
+        selected = count;
+        capture_model_item(model, count++, unavailable);
+        g_free(unavailable);
+    }
+
+    capture_model_finish(drop, count, selected);
+    gtk_widget_set_sensitive(drop, count > 1);
+
+    if (selected_info != NULL
+        && selected_info->camera.kind != TDC_CAMERA_PHYSICAL
+        && selected_info->has_zoom_range
+        && isfinite(selected_info->min_zoom)
+        && isfinite(selected_info->max_zoom)
+        && selected_info->min_zoom > 0.0
+        && selected_info->max_zoom > selected_info->min_zoom) {
+        GtkSpinButton *zoom = GTK_SPIN_BUTTON(
+            page->fields[TDC_SETTING_HARDWARE_ZOOM]);
+        double requested_zoom = profile->source.camera.hardware_zoom;
+
+        gtk_spin_button_set_range(zoom, selected_info->min_zoom,
+                                  selected_info->max_zoom);
+        gtk_spin_button_set_value(zoom, CLAMP(
+            requested_zoom > 0.0 ? requested_zoom : 1.0,
+            selected_info->min_zoom, selected_info->max_zoom));
+        gtk_widget_set_visible(page->zoom_group, TRUE);
+    } else {
+        gtk_widget_set_visible(page->zoom_group, FALSE);
+    }
+}
+
+static void capture_sync_displays(CapturePage *page,
+                                  const TdcCaptureProfile *profile,
+                                  const TdcCapabilities *caps)
+{
+    GtkWidget *drop = page->fields[TDC_SETTING_DISPLAY];
+    GtkStringList *model = capture_model(drop);
+    uint32_t requested = profile->source.screen.display_id;
+    guint selected = GTK_INVALID_LIST_POSITION;
+    guint count = 0;
+
+    if (caps != NULL) {
+        for (size_t i = 0; i < caps->display_count; ++i) {
+            const TdcDisplayInfo *info = &caps->displays[i];
+            const char *name = info->name[0] != '\0'
+                ? info->name : "Display";
+            char *label;
+
+            if (info->native_size.width != 0
+                && info->native_size.height != 0) {
+                label = g_strdup_printf("%s · ID %u · %u × %u", name,
+                                        (unsigned)info->display_id,
+                                        (unsigned)info->native_size.width,
+                                        (unsigned)info->native_size.height);
+            } else {
+                label = g_strdup_printf("%s · ID %u", name,
+                                        (unsigned)info->display_id);
+            }
+
+            page->displays[count] = info->display_id;
+            capture_model_item(model, count, label);
+            if (requested == info->display_id) {
+                selected = count;
+            }
+            ++count;
+            g_free(label);
+        }
+    }
+
+    page->display_count = count;
+    if (selected == GTK_INVALID_LIST_POSITION) {
+        char *label = g_strdup_printf(
+            caps != NULL ? "Unavailable · ID %u" : "Display · ID %u",
+            (unsigned)requested);
+
+        selected = count;
+        capture_model_item(model, count++, label);
+        g_free(label);
+    }
+
+    capture_model_finish(drop, count, selected);
+    gtk_widget_set_sensitive(drop, page->display_count != 0);
+}
+
+static void capture_sync_encoding(CapturePage *page,
+                                  const TdcCaptureProfile *profile,
+                                  const TdcCapabilities *caps)
+{
+    GtkWidget *codec = page->fields[TDC_SETTING_CODEC];
+    GtkWidget *encoder = page->fields[TDC_SETTING_ENCODER];
+    GtkStringList *codec_model = capture_model(codec);
+    GtkStringList *encoder_model = capture_model(encoder);
+    bool available[G_N_ELEMENTS(capture_codec_names)] = {false};
+    guint codec_selected = GTK_INVALID_LIST_POSITION;
+    guint encoder_selected = GTK_INVALID_LIST_POSITION;
+    guint count = 0;
+
+    available[TDC_VIDEO_CODEC_AUTO] = true;
+    if (caps != NULL && caps->encoder_count != 0) {
+        for (size_t i = 0; i < caps->encoder_count; ++i) {
+            guint index = (guint)caps->encoders[i].codec;
+
+            if (index < G_N_ELEMENTS(available)) {
+                available[index] = true;
+            }
+        }
+    } else {
+        for (guint i = 1; i < G_N_ELEMENTS(available); ++i) {
+            available[i] = true;
+        }
+    }
+
+    for (guint i = 0; i < G_N_ELEMENTS(available); ++i) {
+        if (!available[i]) {
+            continue;
+        }
+        page->codecs[count] = (TdcVideoCodec)i;
+        capture_model_item(codec_model, count, capture_codec_names[i]);
+        if ((guint)profile->codec == i) {
+            codec_selected = count;
+        }
+        ++count;
+    }
+
+    page->codec_count = count;
+    if (codec_selected == GTK_INVALID_LIST_POSITION) {
+        const char *name = (guint)profile->codec
+                                < G_N_ELEMENTS(capture_codec_names)
+            ? capture_codec_names[(guint)profile->codec] : "Codec";
+        char *label = g_strdup_printf("%s · Unavailable", name);
+
+        codec_selected = count;
+        capture_model_item(codec_model, count++, label);
+        g_free(label);
+    }
+    capture_model_finish(codec, count, codec_selected);
+
+    count = 0;
+    page->encoders[count][0] = '\0';
+    capture_model_item(encoder_model, count, "Automatic");
+    if (profile->encoder[0] == '\0') {
+        encoder_selected = count;
+    }
+    ++count;
+
+    if (caps != NULL) {
+        for (size_t i = 0; i < caps->encoder_count; ++i) {
+            const TdcEncoderInfo *info = &caps->encoders[i];
+            bool duplicate = false;
+
+            if (info->name[0] == '\0'
+                || (profile->codec != TDC_VIDEO_CODEC_AUTO
+                    && info->codec != profile->codec)) {
+                continue;
+            }
+
+            for (guint j = 1; j < count; ++j) {
+                if (strcmp(page->encoders[j], info->name) == 0) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
+
+            g_strlcpy(page->encoders[count], info->name,
+                      sizeof page->encoders[count]);
+            capture_model_item(encoder_model, count, info->name);
+            if (strcmp(profile->encoder, info->name) == 0) {
+                encoder_selected = count;
+            }
+            ++count;
+        }
+    }
+
+    page->encoder_count = count;
+    if (encoder_selected == GTK_INVALID_LIST_POSITION) {
+        char *label = g_strdup_printf("%s · Unavailable", profile->encoder);
+
+        encoder_selected = count;
+        capture_model_item(encoder_model, count++, label);
+        g_free(label);
+    }
+    capture_model_finish(encoder, count, encoder_selected);
+
+    gtk_widget_set_sensitive(encoder, count > 1);
+    gtk_widget_set_tooltip_text(
+        encoder, profile->encoder[0] != '\0'
+            ? profile->encoder : "Choose a compatible phone encoder.");
+    gtk_spin_button_set_value(
+        GTK_SPIN_BUTTON(page->fields[TDC_SETTING_BITRATE]),
+        (double)profile->bitrate_bps / 1000000.0);
+}
+
+static void capture_sync_meter(CapturePage *page,
+                               const TdcMicMeter *meter,
+                               bool enabled)
+{
+    gint64 now = g_get_monotonic_time();
+    bool valid = enabled && meter->has_pcm
+        && !isnan(meter->pre_mute_peak_dbfs);
+    double peak;
+    double elapsed;
+    char *text;
+
+    if (!valid) {
+        if (page->meter_valid || page->meter_updated == 0) {
+            gtk_level_bar_set_value(GTK_LEVEL_BAR(page->meter), 0.0);
+            gtk_label_set_text(page->meter_text, "—");
+            tdc_ui_set_tone(GTK_WIDGET(page->meter_text), TDC_TONE_NEUTRAL);
+        }
+
+        page->meter_valid = false;
+        page->meter_updated = now;
+        page->peak_hold_until = 0;
+        page->last_sample = 0;
+        page->displayed_peak = -60.0;
+        return;
+    }
+
+    if (gtk_widget_get_root(page->meter) != NULL
+        && !gtk_widget_get_mapped(page->meter)) {
+        page->meter_valid = false;
+        return;
+    }
+
+    if (page->meter_valid && now - page->meter_updated < 35000) {
+        return;
+    }
+
+    peak = CLAMP(meter->pre_mute_peak_dbfs, -60.0, 0.0);
+
+    if (!page->meter_valid || peak >= page->displayed_peak) {
+        if (!page->meter_valid || meter->sampled_at_us != page->last_sample) {
+            page->peak_hold_until = now + 750000;
+        }
+        page->displayed_peak = peak;
+    } else if (now > page->peak_hold_until) {
+        gint64 start = MAX(page->meter_updated, page->peak_hold_until);
+
+        elapsed = (double)(now - start) / 1000000.0;
+        page->displayed_peak = MAX(peak,
+                                    page->displayed_peak - 24.0 * elapsed);
+    }
+
+    page->meter_valid = true;
+    page->meter_updated = now;
+    page->last_sample = meter->sampled_at_us;
+    gtk_level_bar_set_value(GTK_LEVEL_BAR(page->meter),
+                            page->displayed_peak + 60.0);
+
+    if (meter->pre_mute_peak_dbfs <= -60.0) {
+        text = g_strdup("≤ −60 dBFS");
+    } else {
+        text = g_strdup_printf("%.0f dBFS", peak);
+    }
+
+    gtk_label_set_text(page->meter_text, text);
+    g_free(text);
+    tdc_ui_set_tone(GTK_WIDGET(page->meter_text),
+                    peak > -3.0 ? TDC_TONE_ERROR
+                    : peak >= -12.0 ? TDC_TONE_WARNING
+                                    : TDC_TONE_NEUTRAL);
+}
+
+static const char *capture_field_name(TdcSetting setting)
+{
+    switch (setting) {
+    case TDC_SETTING_CAMERA:
+        return "Camera";
+    case TDC_SETTING_DISPLAY:
+        return "Display";
+    case TDC_SETTING_SIZE:
+        return "Dimensions";
+    case TDC_SETTING_FPS:
+        return "Frame rate";
+    case TDC_SETTING_ORIENTATION:
+        return "Orientation";
+    case TDC_SETTING_CODEC:
+        return "Video codec";
+    case TDC_SETTING_BITRATE:
+        return "Video bitrate";
+    case TDC_SETTING_ENCODER:
+        return "Encoder";
+    case TDC_SETTING_HARDWARE_ZOOM:
+        return "Camera zoom";
+    case TDC_SETTING_AUDIO_SOURCE:
+        return "Audio source";
+    default:
+        return "Profile";
+    }
+}
+
+void tdc_ui_capture_page_sync(TdcUiApp *app,
+                              const TdcStateSnapshot *snap,
+                              const TdcPresentation *pres)
+{
+    CapturePage *page;
+    const TdcCaptureProfile *profile;
+    const TdcCapabilities *caps;
+    TdcCaptureProfile defaults;
+    bool was_syncing;
+    bool camera;
+    bool automatic_size;
+    bool audio;
+    guint rotation = GTK_INVALID_LIST_POSITION;
+
+    if (app->capture_page == NULL) {
+        return;
+    }
+
+    page = g_object_get_data(G_OBJECT(app->capture_page), "td-capture-page");
+    if (page == NULL) {
+        return;
+    }
+
+    was_syncing = app->syncing;
+    app->syncing = true;
+
+    camera = snap->video_source == TDC_SOURCE_CAMERA;
+    profile = &snap->profiles.draft.value;
+    if (profile->kind != snap->video_source) {
+        tdc_capture_profile_defaults(snap->video_source, &defaults);
+        profile = &defaults;
+    }
+    caps = capture_capabilities(snap);
+
+    if (!page->initialized
+        || page->last_source != snap->video_source
+        || page->last_device.transport_key != snap->selected.transport_key
+        || page->last_device.transport_incarnation
+           != snap->selected.transport_incarnation) {
+        page->last_size = (TdcSize){1920u, 1080u};
+        page->last_source = snap->video_source;
+        page->last_device = snap->selected;
+        page->initialized = true;
+        page->meter_valid = false;
+    }
+
+    gtk_toggle_button_set_active(
+        GTK_TOGGLE_BUTTON(camera ? page->camera_toggle : page->screen_toggle),
+        TRUE);
+    gtk_widget_set_sensitive(app->video_source,
+                             pres->can_change_video_source);
+    gtk_widget_set_tooltip_text(
+        app->video_source,
+        pres->can_change_video_source
+            ? "Choose the phone camera or screen."
+            : "Stop capture to change the device or video source.");
+
+    gtk_widget_set_sensitive(page->profile_controls, pres->can_edit_profile);
+    gtk_widget_set_visible(page->camera_group, camera);
+    gtk_widget_set_visible(page->display_group, !camera);
+    gtk_widget_set_visible(page->orientation_group, !camera);
+    gtk_widget_set_visible(page->privacy, !camera);
+
+    if (camera) {
+        capture_sync_cameras(page, profile, caps);
+    } else {
+        capture_sync_displays(page, profile, caps);
+        gtk_widget_set_visible(page->zoom_group, FALSE);
+    }
+
+    gtk_drop_down_set_selected(
+        GTK_DROP_DOWN(page->fields[TDC_SETTING_PROFILE]),
+        (guint)profile->preset);
+    gtk_drop_down_set_selected(
+        GTK_DROP_DOWN(page->fields[TDC_SETTING_ORIENTATION]),
+        (guint)profile->orientation);
+    gtk_widget_set_visible(page->custom,
+                           profile->preset == TDC_PROFILE_CUSTOM);
+
+    automatic_size = profile->size.width == 0 && profile->size.height == 0;
+    if (!automatic_size) {
+        page->last_size = profile->size;
+    }
+    gtk_check_button_set_label(GTK_CHECK_BUTTON(page->automatic_size),
+                               camera ? "Automatic size"
+                                      : "Use native display size");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(page->automatic_size),
+                                automatic_size);
+    gtk_widget_set_sensitive(page->dimensions, !automatic_size);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(page->width),
+                              (double)page->last_size.width);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(page->height),
+                              (double)page->last_size.height);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(page->fields[TDC_SETTING_FPS]),
+                              (double)profile->fps);
+
+    capture_sync_encoding(page, profile, caps);
+    gtk_widget_set_sensitive(page->fields[TDC_SETTING_CODEC],
+                             pres->can_edit_profile);
+    gtk_widget_set_sensitive(page->fields[TDC_SETTING_BITRATE],
+                             pres->can_edit_profile);
+    gtk_widget_set_sensitive(page->fields[TDC_SETTING_ENCODER],
+                             pres->can_edit_profile
+                             && (page->encoder_count > 1
+                                 || profile->encoder[0] != '\0'));
+    gtk_widget_set_sensitive(page->fields[TDC_SETTING_HARDWARE_ZOOM],
+                             pres->can_edit_profile);
+
+    audio = profile->audio_source == TDC_AUDIO_PHONE_MIC;
+    gtk_drop_down_set_selected(
+        GTK_DROP_DOWN(page->fields[TDC_SETTING_AUDIO_SOURCE]),
+        (guint)profile->audio_source);
+    gtk_widget_set_sensitive(
+        page->fields[TDC_SETTING_AUDIO_SOURCE],
+        pres->can_edit_profile
+        && (caps == NULL || caps->phone_mic_supported || audio));
+    gtk_widget_set_tooltip_text(
+        page->fields[TDC_SETTING_AUDIO_SOURCE],
+        caps != NULL && !caps->phone_mic_supported
+            ? "Phone microphone capture is unavailable on this transport."
+            : NULL);
+    gtk_widget_set_visible(page->audio_details, audio);
+    gtk_check_button_set_active(
+        GTK_CHECK_BUTTON(page->fields[TDC_SETTING_MUTE_OUTPUT]),
+        snap->publication.muted);
+    gtk_widget_set_sensitive(page->fields[TDC_SETTING_MUTE_OUTPUT],
+                             pres->can_mute);
+    gtk_widget_set_visible(page->mute_hint,
+                           audio && snap->publication.muted
+                           && snap->publication.audio_enabled);
+    capture_sync_meter(page, &snap->mic_meter, audio);
+
+    for (guint i = 0; i < G_N_ELEMENTS(capture_rotation_values); ++i) {
+        if (capture_rotation_values[i] == snap->composition.transform.rotation) {
+            rotation = i;
+            break;
+        }
+    }
+
+    gtk_drop_down_set_selected(
+        GTK_DROP_DOWN(page->fields[TDC_SETTING_OUTPUT_ROTATION]), rotation);
+    gtk_drop_down_set_selected(
+        GTK_DROP_DOWN(page->fields[TDC_SETTING_FRAMING]),
+        (guint)snap->composition.transform.framing);
+    gtk_check_button_set_active(
+        GTK_CHECK_BUTTON(page->fields[TDC_SETTING_MIRROR]),
+        snap->composition.transform.mirror);
+
+    gtk_widget_set_visible(page->restart_badge, pres->restart_pending);
+    gtk_widget_set_visible(page->next_badge, pres->next_start_changes);
+    gtk_widget_set_visible(page->invalid_badge, pres->profile_invalid);
+
+    if (pres->profile_invalid) {
+        TdcError error = snap->profiles.validation_issue.error;
+        char *message = g_strdup_printf(
+            "Invalid profile · %s\n%s",
+            capture_field_name(pres->invalid_setting),
+            tdc_ui_error_label(error == TDC_OK
+                               ? TDC_ERR_INVALID_PROFILE : error));
+
+        gtk_label_set_text(GTK_LABEL(page->invalid_badge), message);
+        g_free(message);
+    }
+
+    for (guint i = 1; i < (guint)TDC_SETTING_COUNT; ++i) {
+        GtkWidget *field = page->fields[i];
+
+        if (field == NULL) {
+            continue;
+        }
+        if (pres->profile_invalid && (guint)pres->invalid_setting == i) {
+            gtk_widget_add_css_class(field, "error");
+        } else {
+            gtk_widget_remove_css_class(field, "error");
+        }
+    }
+
+    if (pres->profile_invalid && pres->invalid_setting == TDC_SETTING_SIZE) {
+        gtk_widget_add_css_class(page->dimensions, "error");
+    } else {
+        gtk_widget_remove_css_class(page->dimensions, "error");
+    }
+
+    app->syncing = was_syncing;
+}

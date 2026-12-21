@@ -1,0 +1,369 @@
+#ifndef TDC_TYPES_H
+#define TDC_TYPES_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* All string capacities are byte counts including the terminating NUL.
+ * Stored strings must be valid UTF-8. Reject oversized identifiers.
+ */
+#define TDC_DEVICE_ID_MAX       192u
+#define TDC_SERIAL_MAX          320u
+#define TDC_MODEL_MAX           128u
+#define TDC_PRODUCT_MAX         128u
+#define TDC_DEVICE_NAME_MAX     128u
+#define TDC_USB_PATH_MAX        128u
+#define TDC_GUID_MAX            128u
+#define TDC_HOST_MAX            256u
+#define TDC_MDNS_INSTANCE_MAX    64u
+#define TDC_CAMERA_ID_MAX        64u
+#define TDC_ENCODER_NAME_MAX    128u
+#define TDC_LABEL_MAX           128u
+#define TDC_PATH_MAX           4096u
+#define TDC_V4L2_DEVICE_MAX     128u
+
+#define TDC_MAX_DEVICES          32u
+#define TDC_MAX_CAMERAS          32u
+#define TDC_MAX_SIZES            64u
+#define TDC_MAX_ENCODERS         64u
+#define TDC_MAX_DISPLAYS         16u
+#define TDC_MAX_MDNS             32u
+#define TDC_MAX_NEARBY           16u
+#define TDC_MAX_SAVED_DEVICES    32u
+
+/* Zero denotes an unassigned application ID or revision.
+ * External node IDs may legitimately be zero.
+ */
+typedef uint64_t TdcRevision;
+typedef uint64_t TdcGeneration;
+typedef uint64_t TdcTransportKey;
+typedef uint64_t TdcEndpointId;
+typedef uint64_t TdcNearbyId;
+typedef uint32_t TdcNodeId;
+
+#define TDC_REVISION_NONE       UINT64_C(0)
+#define TDC_GENERATION_NONE     UINT64_C(0)
+#define TDC_TRANSPORT_KEY_NONE  UINT64_C(0)
+#define TDC_ENDPOINT_ID_NONE    UINT64_C(0)
+#define TDC_NEARBY_ID_NONE      UINT64_C(0)
+#define TDC_NODE_ID_INVALID     UINT32_MAX
+
+typedef struct TdcDeviceId {
+    char value[TDC_DEVICE_ID_MAX];
+} TdcDeviceId;
+
+typedef struct TdcSize {
+    uint32_t width;
+    uint32_t height;
+} TdcSize;
+
+typedef struct TdcRate {
+    uint32_t numerator;
+    uint32_t denominator;
+} TdcRate;
+
+typedef struct TdcTransportSelection {
+    TdcTransportKey transport_key;
+    TdcGeneration transport_incarnation;
+} TdcTransportSelection;
+
+typedef enum TdcError {
+    TDC_OK = 0,
+    TDC_ERR_INVALID_ARGUMENT,
+    TDC_ERR_INVALID_STATE,
+    TDC_ERR_INVALID_UTF8,
+    TDC_ERR_OUT_OF_RANGE,
+    TDC_ERR_CAPACITY,
+    TDC_ERR_TRUNCATED,
+    TDC_ERR_MALFORMED,
+    TDC_ERR_UNSUPPORTED,
+    TDC_ERR_NOT_FOUND,
+    TDC_ERR_AMBIGUOUS,
+    TDC_ERR_BUSY,
+    TDC_ERR_STALE,
+    TDC_ERR_CANCELED,
+    TDC_ERR_TIMEOUT,
+    TDC_ERR_NO_MEMORY,
+    TDC_ERR_IO,
+    TDC_ERR_PERMISSION,
+    TDC_ERR_DEPENDENCY,
+    TDC_ERR_ADB_MISSING,
+    TDC_ERR_ADB_CONFLICT,
+    TDC_ERR_ADB_PROTOCOL,
+    TDC_ERR_ADB_UNAVAILABLE,
+    TDC_ERR_DEVICE_NOT_SELECTED,
+    TDC_ERR_DEVICE_UNAUTHORIZED,
+    TDC_ERR_DEVICE_OFFLINE,
+    TDC_ERR_DEVICE_NO_PERMISSIONS,
+    TDC_ERR_DEVICE_DISCONNECTED,
+    TDC_ERR_IDENTITY_MISMATCH,
+    TDC_ERR_ENDPOINT_EXPIRED,
+    TDC_ERR_PAIR_FAILED,
+    TDC_ERR_CONNECT_FAILED,
+    TDC_ERR_PROBE_FAILED,
+    TDC_ERR_INVALID_PROFILE,
+    TDC_ERR_PHYSICAL_CAMERA_UNAVAILABLE,
+    TDC_ERR_PHYSICAL_CAMERA_UNCONFIRMED,
+    TDC_ERR_SERVER_UNAVAILABLE,
+    TDC_ERR_SERVER_MISMATCH,
+    TDC_ERR_LAUNCH_FAILED,
+    TDC_ERR_EXPORT_PROTOCOL,
+    TDC_ERR_FIRST_FRAME_TIMEOUT,
+    TDC_ERR_CONTENT_STALE,
+    TDC_ERR_DECODE,
+    TDC_ERR_RENDER,
+    TDC_ERR_FORMAT,
+    TDC_ERR_PIPEWIRE,
+    TDC_ERR_V4L2,
+    TDC_ERR_CONFIG_CORRUPT,
+    TDC_ERR_CONFIG_FUTURE,
+    TDC_ERR_CONFIG_MIGRATION,
+    TDC_ERR_CONFIG_READ_ONLY,
+    TDC_ERR_INTERNAL
+} TdcError;
+
+typedef enum TdcVideoSource {
+    TDC_SOURCE_CAMERA = 0,
+    TDC_SOURCE_SCREEN
+} TdcVideoSource;
+
+typedef enum TdcAudioSource {
+    TDC_AUDIO_OFF = 0,
+    TDC_AUDIO_PHONE_MIC
+} TdcAudioSource;
+
+typedef enum TdcOutputKind {
+    TDC_OUTPUT_CAMERA = 0,
+    TDC_OUTPUT_MICROPHONE,
+    TDC_OUTPUT_V4L2
+} TdcOutputKind;
+
+/* Independent domain state machines. */
+
+typedef enum TdcSessionState {
+    TDC_SESSION_STOPPED = 0,
+    TDC_SESSION_PROBING,
+    TDC_SESSION_READY,
+    TDC_SESSION_STARTING,
+    TDC_SESSION_LIVE,
+    TDC_SESSION_WAITING,
+    TDC_SESSION_RECONFIGURING,
+    TDC_SESSION_RECONNECTING,
+    TDC_SESSION_STOPPING,
+    TDC_SESSION_FAILED
+} TdcSessionState;
+
+typedef enum TdcPwRegState {
+    TDC_PW_REG_UNAVAILABLE = 0,
+    TDC_PW_REG_REGISTERING,
+    TDC_PW_REG_REGISTERED,
+    TDC_PW_REG_FAILED
+} TdcPwRegState;
+
+typedef enum TdcPwActivityState {
+    TDC_PW_ACTIVITY_IDLE = 0,
+    TDC_PW_ACTIVITY_NEGOTIATING,
+    TDC_PW_ACTIVITY_STREAMING
+} TdcPwActivityState;
+
+typedef enum TdcVideoContentState {
+    TDC_VIDEO_CONTENT_STOPPED_SLATE = 0,
+    TDC_VIDEO_CONTENT_RECONFIGURING_SLATE,
+    TDC_VIDEO_CONTENT_LIVE_FRAME,
+    TDC_VIDEO_CONTENT_STALE
+} TdcVideoContentState;
+
+typedef enum TdcMicContentState {
+    TDC_MIC_CONTENT_OFF = 0,
+    TDC_MIC_CONTENT_WAITING_FOR_PCM,
+    TDC_MIC_CONTENT_LIVE,
+    TDC_MIC_CONTENT_MUTED,
+    TDC_MIC_CONTENT_STALE
+} TdcMicContentState;
+
+typedef enum TdcReceiverTestState {
+    TDC_TEST_NOT_REQUESTED = 0,
+    TDC_TEST_RUNNING,
+    TDC_TEST_PASSED,
+    TDC_TEST_FAILED,
+    TDC_TEST_INCONCLUSIVE,
+    TDC_TEST_CANCELED
+} TdcReceiverTestState;
+
+/* Presentation vocabulary. The controller derives these values. */
+
+typedef enum TdcStatusTone {
+    TDC_TONE_NEUTRAL = 0,
+    TDC_TONE_INFO,
+    TDC_TONE_SUCCESS,
+    TDC_TONE_WARNING,
+    TDC_TONE_ERROR
+} TdcStatusTone;
+
+typedef enum TdcAdbStatus {
+    TDC_ADB_STATUS_UNKNOWN = 0,
+    TDC_ADB_STATUS_CHECKING,
+    TDC_ADB_STATUS_READY,
+    TDC_ADB_STATUS_NO_DEVICE,
+    TDC_ADB_STATUS_CONNECTED,
+    TDC_ADB_STATUS_UNAUTHORIZED,
+    TDC_ADB_STATUS_OFFLINE,
+    TDC_ADB_STATUS_NO_PERMISSIONS,
+    TDC_ADB_STATUS_CONFLICT,
+    TDC_ADB_STATUS_UNAVAILABLE,
+    TDC_ADB_STATUS_FAILED
+} TdcAdbStatus;
+
+typedef enum TdcCaptureStatus {
+    TDC_CAPTURE_STATUS_STOPPED = 0,
+    TDC_CAPTURE_STATUS_PROBING,
+    TDC_CAPTURE_STATUS_READY,
+    TDC_CAPTURE_STATUS_STARTING,
+    TDC_CAPTURE_STATUS_LIVE,
+    TDC_CAPTURE_STATUS_WAITING,
+    TDC_CAPTURE_STATUS_RECONFIGURING,
+    TDC_CAPTURE_STATUS_RECONNECTING,
+    TDC_CAPTURE_STATUS_STOPPING,
+    TDC_CAPTURE_STATUS_FAILED
+} TdcCaptureStatus;
+
+typedef enum TdcCameraStatus {
+    TDC_CAMERA_STATUS_UNAVAILABLE = 0,
+    TDC_CAMERA_STATUS_REGISTERING,
+    TDC_CAMERA_STATUS_READY,
+    TDC_CAMERA_STATUS_IDLE,
+    TDC_CAMERA_STATUS_NEGOTIATING,
+    TDC_CAMERA_STATUS_STREAMING,
+    TDC_CAMERA_STATUS_SLATE,
+    TDC_CAMERA_STATUS_RECONFIGURING,
+    TDC_CAMERA_STATUS_LIVE,
+    TDC_CAMERA_STATUS_STALE,
+    TDC_CAMERA_STATUS_FAILED
+} TdcCameraStatus;
+
+typedef enum TdcMicStatus {
+    TDC_MIC_STATUS_UNAVAILABLE = 0,
+    TDC_MIC_STATUS_REGISTERING,
+    TDC_MIC_STATUS_READY,
+    TDC_MIC_STATUS_IDLE,
+    TDC_MIC_STATUS_NEGOTIATING,
+    TDC_MIC_STATUS_OFF,
+    TDC_MIC_STATUS_WAITING,
+    TDC_MIC_STATUS_LIVE,
+    TDC_MIC_STATUS_MUTED,
+    TDC_MIC_STATUS_SILENCE,
+    TDC_MIC_STATUS_STALE,
+    TDC_MIC_STATUS_FAILED
+} TdcMicStatus;
+
+typedef enum TdcPrimaryAction {
+    TDC_PRIMARY_START_CAPTURE = 0,
+    TDC_PRIMARY_STOP_CAPTURE,
+    TDC_PRIMARY_CANCEL,
+    TDC_PRIMARY_RETRY,
+    TDC_PRIMARY_SELECT_DEVICE,
+    TDC_PRIMARY_NONE
+} TdcPrimaryAction;
+
+typedef enum TdcSettingTiming {
+    TDC_TIMING_STOP_REQUIRED = 0,
+    TDC_TIMING_RESTART,
+    TDC_TIMING_LIVE,
+    TDC_TIMING_NEXT_START,
+    TDC_TIMING_APPLY_IDLE
+} TdcSettingTiming;
+
+typedef enum TdcSetting {
+    TDC_SETTING_NONE = 0,
+    TDC_SETTING_DEVICE,
+    TDC_SETTING_VIDEO_SOURCE,
+    TDC_SETTING_CAMERA,
+    TDC_SETTING_DISPLAY,
+    TDC_SETTING_PROFILE,
+    TDC_SETTING_SIZE,
+    TDC_SETTING_FPS,
+    TDC_SETTING_ORIENTATION,
+    TDC_SETTING_CODEC,
+    TDC_SETTING_BITRATE,
+    TDC_SETTING_ENCODER,
+    TDC_SETTING_HARDWARE_ZOOM,
+    TDC_SETTING_AUDIO_SOURCE,
+    TDC_SETTING_OUTPUT_ROTATION,
+    TDC_SETTING_FRAMING,
+    TDC_SETTING_MIRROR,
+    TDC_SETTING_DIGITAL_ZOOM,
+    TDC_SETTING_PAN,
+    TDC_SETTING_PREVIEW_SCALER,
+    TDC_SETTING_OUTPUT_SCALER,
+    TDC_SETTING_MUTE_OUTPUT,
+    TDC_SETTING_HIDE_PREVIEW,
+    TDC_SETTING_APPEARANCE,
+    TDC_SETTING_PREFERRED_OUTPUT_FORMAT,
+    TDC_SETTING_PRESENTATION_PACING,
+    TDC_SETTING_V4L2_ENABLED,
+    TDC_SETTING_V4L2_DEVICE,
+    TDC_SETTING_ADB_OVERRIDE,
+    TDC_SETTING_SCRCPY_OVERRIDE,
+    TDC_SETTING_AUTO_SELECT,
+    TDC_SETTING_SELECT_AFTER_CONNECT,
+    TDC_SETTING_BOUNDED_RECONNECT,
+    TDC_SETTING_COUNT
+} TdcSetting;
+
+/* Immediate session preferences use LIVE timing.
+ * Invalid setting tags are rejected before applying a patch.
+ */
+static inline TdcSettingTiming tdc_setting_timing(TdcSetting setting)
+{
+    switch (setting) {
+    case TDC_SETTING_DEVICE:
+    case TDC_SETTING_VIDEO_SOURCE:
+        return TDC_TIMING_STOP_REQUIRED;
+
+    case TDC_SETTING_CAMERA:
+    case TDC_SETTING_DISPLAY:
+    case TDC_SETTING_PROFILE:
+    case TDC_SETTING_SIZE:
+    case TDC_SETTING_FPS:
+    case TDC_SETTING_ORIENTATION:
+    case TDC_SETTING_CODEC:
+    case TDC_SETTING_BITRATE:
+    case TDC_SETTING_ENCODER:
+    case TDC_SETTING_HARDWARE_ZOOM:
+    case TDC_SETTING_AUDIO_SOURCE:
+        return TDC_TIMING_RESTART;
+
+    case TDC_SETTING_OUTPUT_ROTATION:
+    case TDC_SETTING_FRAMING:
+    case TDC_SETTING_MIRROR:
+    case TDC_SETTING_DIGITAL_ZOOM:
+    case TDC_SETTING_PAN:
+    case TDC_SETTING_PREVIEW_SCALER:
+    case TDC_SETTING_OUTPUT_SCALER:
+    case TDC_SETTING_MUTE_OUTPUT:
+    case TDC_SETTING_HIDE_PREVIEW:
+    case TDC_SETTING_APPEARANCE:
+    case TDC_SETTING_AUTO_SELECT:
+    case TDC_SETTING_SELECT_AFTER_CONNECT:
+    case TDC_SETTING_BOUNDED_RECONNECT:
+        return TDC_TIMING_LIVE;
+
+    case TDC_SETTING_PREFERRED_OUTPUT_FORMAT:
+    case TDC_SETTING_PRESENTATION_PACING:
+    case TDC_SETTING_V4L2_ENABLED:
+    case TDC_SETTING_V4L2_DEVICE:
+        return TDC_TIMING_NEXT_START;
+
+    case TDC_SETTING_ADB_OVERRIDE:
+    case TDC_SETTING_SCRCPY_OVERRIDE:
+        return TDC_TIMING_APPLY_IDLE;
+
+    case TDC_SETTING_NONE:
+    case TDC_SETTING_COUNT:
+    default:
+        return TDC_TIMING_STOP_REQUIRED;
+    }
+}
+
+#endif

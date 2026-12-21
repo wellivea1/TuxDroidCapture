@@ -1,0 +1,131 @@
+#include "vk_renderer.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void verify_gpu_4scalers_and_transforms(TdcVkRenderer *vk)
+{
+    /* Synthetic 128x64 NV12 frame: left half bright (Y=220), right half dark (Y=40). */
+    const uint32_t sw = 128u, sh = 64u;
+    size_t src_bytes = (size_t)sw * sh * 3u / 2u;
+    uint8_t *src_nv12 = (uint8_t *)malloc(src_bytes);
+    assert(src_nv12 != NULL);
+    for (uint32_t y = 0u; y < sh; ++y) {
+        for (uint32_t x = 0u; x < sw; ++x) {
+            src_nv12[y * sw + x] = (x < sw / 2u) ? 220u : 40u;
+        }
+    }
+    memset(src_nv12 + (size_t)sw * sh, 128, (size_t)sw * sh / 2u);
+
+    TdcCpuSourceFrame src = {
+        .width = sw,
+        .height = sh,
+        .format = TDC_DIAG_VIDEO_NV12,
+        .data = src_nv12,
+        .size = src_bytes,
+    };
+
+    const uint32_t ow = 128u, oh = 64u;
+    uint8_t bgra[128u * 64u * 4u];
+    uint8_t nv12[128u * 64u * 3u / 2u];
+
+    /* 1. Exercise ALL 4 live GPU scalers + GPU NV12 BT.709 packing! */
+    const TdcScaler scalers[4] = {
+        TDC_SCALER_EWA_LANCZOS_SHARP,
+        TDC_SCALER_LANCZOS_3,
+        TDC_SCALER_BILINEAR,
+        TDC_SCALER_NEAREST,
+    };
+    for (int i = 0; i < 4; ++i) {
+        TdcComposition comp;
+        tdc_composition_defaults(&comp);
+        comp.output_scaler = scalers[i];
+
+        assert(tdc_vk_renderer_compose(vk, &src, &comp, TDC_COMPOSITION_OUTPUT,
+                                       ow, oh, bgra, sizeof(bgra), nv12, sizeof(nv12)));
+
+        /* Left side bright, right side dark in BOTH BGRA and GPU-packed NV12! */
+        uint8_t bgra_left_g  = bgra[(32u * ow + 20u) * 4u + 1u];
+        uint8_t bgra_right_g = bgra[(32u * ow + 108u) * 4u + 1u];
+        uint8_t nv12_left_y  = nv12[32u * ow + 20u];
+        uint8_t nv12_right_y = nv12[32u * ow + 108u];
+        assert(bgra_left_g > 200u && bgra_right_g < 50u);
+        assert(nv12_left_y > 195u && nv12_right_y < 55u);
+    }
+
+    /* 2. Horizontal mirror swaps bright/dark sides on GPU! */
+    TdcComposition mcomp;
+    tdc_composition_defaults(&mcomp);
+    mcomp.transform.mirror = true;
+    mcomp.output_scaler = TDC_SCALER_EWA_LANCZOS_SHARP;
+    assert(tdc_vk_renderer_compose(vk, &src, &mcomp, TDC_COMPOSITION_OUTPUT,
+                                   ow, oh, bgra, sizeof(bgra), nv12, sizeof(nv12)));
+    assert(bgra[(32u * ow + 20u) * 4u + 1u] < 50u);
+    assert(bgra[(32u * ow + 108u) * 4u + 1u] > 200u);
+
+    /* 3. 90-degree rotation + Fit pillarbox into 128x128: margins stay opaque black! */
+    TdcComposition rcomp;
+    tdc_composition_defaults(&rcomp);
+    rcomp.transform.rotation = TDC_ROTATION_90;
+    rcomp.transform.framing = TDC_FRAMING_FIT;
+    rcomp.output_scaler = TDC_SCALER_LANCZOS_3;
+    uint8_t sq_bgra[128u * 128u * 4u];
+    assert(tdc_vk_renderer_compose(vk, &src, &rcomp, TDC_COMPOSITION_OUTPUT,
+                                   128u, 128u, sq_bgra, sizeof(sq_bgra), NULL, 0u));
+    /* Left pillarbox margin (x=4, y=64) must be opaque black (0,0,0,255). */
+    assert(sq_bgra[(64u * 128u + 4u) * 4u + 1u] == 0u);
+    assert(sq_bgra[(64u * 128u + 4u) * 4u + 3u] == 255u);
+    /* Top vs bottom inside rotated center column must differ strongly. */
+    uint8_t top_g = sq_bgra[(20u * 128u + 64u) * 4u + 1u];
+    uint8_t bot_g = sq_bgra[(108u * 128u + 64u) * 4u + 1u];
+    assert(abs((int)top_g - (int)bot_g) > 140);
+
+    free(src_nv12);
+    puts("Vulkan GPU 4-scaler + rotate/mirror/Fit + NV12 pack: OK");
+}
+
+int main(int argc, char **argv)
+{
+    /* 1. Verify EWA Lanczos Sharp Jinc LUT properties (matches mpv/WinDroidCapture). */
+    float lut[TDC_EWA_LUT_ENTRIES];
+    tdc_ewa_lanczos_sharp_lut(lut);
+    assert(fabsf(lut[0] - 1.0f) < 1e-5f);
+    assert(fabsf(lut[TDC_EWA_LUT_ENTRIES - 1u]) < 1e-5f);
+    bool has_neg = false;
+    for (uint32_t i = 0u; i < TDC_EWA_LUT_ENTRIES; ++i) {
+        assert(isfinite(lut[i]));
+        if (lut[i] < -0.05f) has_neg = true;
+    }
+    assert(has_neg);
+
+    /* 2. Probe real Vulkan GPU, build all 5 pipelines, and run full 4-scaler composition! */
+    const char *shader_dir = (argc > 1) ? argv[1] : NULL;
+    TdcVkCapabilities caps;
+    TdcVkRenderer *vk = tdc_vk_renderer_create(shader_dir, &caps);
+    if (vk == NULL) {
+        puts("SKIP: No Vulkan device available");
+        return 77;
+    }
+
+    printf("Vulkan GPU: %s (hw=%d, dmabuf=%d, drm_mod=%d, fence_fd=%d, timeline=%d, shaders=%d)\n",
+           caps.device_name,
+           caps.is_hardware_gpu ? 1 : 0,
+           caps.ext_dmabuf ? 1 : 0,
+           caps.ext_drm_format_modifier ? 1 : 0,
+           caps.ext_external_fence_fd ? 1 : 0,
+           caps.ext_timeline_semaphore ? 1 : 0,
+           tdc_vk_renderer_shaders_ready(vk) ? 1 : 0);
+
+    assert(caps.available);
+    if (shader_dir != NULL) {
+        assert(tdc_vk_renderer_shaders_ready(vk));
+        verify_gpu_4scalers_and_transforms(vk);
+    }
+
+    tdc_vk_renderer_destroy(vk);
+    puts("test_vk_probe: PASS");
+    return 0;
+}

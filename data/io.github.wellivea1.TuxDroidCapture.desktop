@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=TuxDroid Capture
+GenericName=Android Camera and Screen Virtual Device
+Comment=Stream Android phone camera, screen, and microphone to Linux PipeWire virtual devices
+Exec=tuxdroid-capture
+Icon=camera-web
+Terminal=false
+Categories=AudioVideo;Video;Recorder;Utility;
+Keywords=Android;Camera;Webcam;Microphone;PipeWire;ADB;scrcpy;
+StartupNotify=true
+StartupWMClass=io.github.wellivea1.TuxDroidCapture
