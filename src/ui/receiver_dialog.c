@@ -19,6 +19,7 @@ enum {
 
 typedef struct ReceiverOutput {
     TdcOutputKind kind;
+    GtkLabel *identifier;
     GtkLabel *node;
     GtkLabel *result;
     GtkLabel *tier;
@@ -84,6 +85,18 @@ static void receiver_set_label(GtkLabel *label, const char *text)
 }
 
 static GtkWidget *receiver_label(const char *text)
+{
+    GtkWidget *label = gtk_label_new(text);
+
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_valign(label, GTK_ALIGN_CENTER);
+
+    return label;
+}
+
+static GtkWidget *receiver_wrap_label(const char *text)
 {
     GtkWidget *label = gtk_label_new(text);
 
@@ -540,17 +553,19 @@ static GtkWidget *receiver_build_output(ReceiverDialog *dialog,
     const char *name = camera ? TDC_PW_CAMERA_DESC : TDC_PW_MIC_DESC;
     const char *node_name = camera
         ? TDC_PW_CAMERA_NODE_NAME : TDC_PW_MIC_NODE_NAME;
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
     GtkWidget *title = receiver_label(name);
     GtkWidget *identifier = receiver_label(node_name);
     GtkWidget *node = receiver_label("Unknown");
-    GtkWidget *result = receiver_label("Not checked");
+    GtkWidget *result = receiver_wrap_label("Not checked");
     GtkWidget *tier = receiver_label("Not requested");
-    GtkWidget *error = receiver_label("");
+    GtkWidget *error = receiver_wrap_label("");
+    GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *test = gtk_button_new_with_label(
         camera ? "Test camera" : "Test microphone");
 
     output->kind = kind;
+    output->identifier = GTK_LABEL(identifier);
     output->node = GTK_LABEL(node);
     output->result = GTK_LABEL(result);
     output->tier = GTK_LABEL(tier);
@@ -559,15 +574,17 @@ static GtkWidget *receiver_build_output(ReceiverDialog *dialog,
 
     gtk_widget_add_css_class(box, "td-section");
     gtk_widget_add_css_class(title, "td-section-title");
-    gtk_widget_add_css_class(title, "heading");
-    gtk_widget_add_css_class(identifier, "dim-label");
-    gtk_widget_add_css_class(tier, "dim-label");
-    gtk_widget_add_css_class(result, "td-status");
-    gtk_widget_add_css_class(result, "heading");
+    gtk_widget_add_css_class(identifier, "td-secondary");
+    gtk_widget_add_css_class(tier, "td-secondary");
+    gtk_widget_add_css_class(result, "td-section-title");
 
     gtk_label_set_selectable(GTK_LABEL(identifier), TRUE);
     gtk_label_set_selectable(GTK_LABEL(node), TRUE);
+    gtk_widget_set_focusable(identifier, FALSE);
+    gtk_widget_set_focusable(node, FALSE);
     gtk_widget_set_hexpand(box, TRUE);
+    gtk_widget_set_vexpand(spacer, TRUE);
+    gtk_widget_set_margin_top(test, 4);
     gtk_widget_set_sensitive(test, FALSE);
     gtk_widget_set_visible(error, FALSE);
     tdc_ui_set_tone(error, TDC_TONE_ERROR);
@@ -582,6 +599,7 @@ static GtkWidget *receiver_build_output(ReceiverDialog *dialog,
     gtk_box_append(GTK_BOX(box), result);
     gtk_box_append(GTK_BOX(box), tier);
     gtk_box_append(GTK_BOX(box), error);
+    gtk_box_append(GTK_BOX(box), spacer);
     gtk_box_append(GTK_BOX(box), test);
 
     g_signal_connect(test, "clicked",
@@ -597,13 +615,13 @@ static GtkWidget *receiver_build_evidence(ReceiverDialog *dialog)
     GtkWidget *camera = receiver_label("Camera");
     GtkWidget *microphone = receiver_label("Microphone");
 
-    gtk_grid_set_column_spacing(GTK_GRID(grid), 24);
-    gtk_grid_set_row_spacing(GTK_GRID(grid), 7);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
     gtk_widget_add_css_class(grid, "td-evidence-table");
 
-    gtk_widget_add_css_class(heading, "heading");
-    gtk_widget_add_css_class(camera, "heading");
-    gtk_widget_add_css_class(microphone, "heading");
+    gtk_widget_add_css_class(heading, "td-evidence-heading");
+    gtk_widget_add_css_class(camera, "td-evidence-heading");
+    gtk_widget_add_css_class(microphone, "td-evidence-heading");
 
     gtk_grid_attach(GTK_GRID(grid), heading, 0, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), camera, 1, 0, 1, 1);
@@ -642,15 +660,15 @@ static GtkWidget *receiver_build_evidence(ReceiverDialog *dialog)
 
 static GtkWidget *receiver_build_content(ReceiverDialog *dialog)
 {
-    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *scroll = gtk_scrolled_window_new();
-    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
-    GtkWidget *outputs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 18);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *outputs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     GtkWidget *title = receiver_label("Test input");
-    GtkWidget *description = receiver_label(
+    GtkWidget *description = receiver_wrap_label(
         "The local test client opens only the selected TuxDroid "
         "PipeWire output. Camera and microphone tests run independently.");
-    GtkWidget *scope = receiver_label(
+    GtkWidget *scope = receiver_wrap_label(
         "Successful local reception confirms publication through the "
         "PipeWire daemon. Browser and conferencing application permissions "
         "and device selections remain unknown.");
@@ -664,19 +682,14 @@ static GtkWidget *receiver_build_content(ReceiverDialog *dialog)
     dialog->progress = GTK_LABEL(progress);
 
     gtk_widget_add_css_class(root, "td-receiver-dialog");
-    gtk_widget_add_css_class(title, "title-2");
-    gtk_widget_add_css_class(description, "dim-label");
-    gtk_widget_add_css_class(scope, "td-muted");
-    gtk_widget_add_css_class(scope, "dim-label");
-    gtk_widget_add_css_class(footer, "td-action-band");
+    gtk_widget_add_css_class(title, "td-page-title");
+    gtk_widget_add_css_class(description, "td-hint");
+    gtk_widget_add_css_class(scope, "td-hint");
+    gtk_widget_add_css_class(footer, "td-page-footer");
 
-    gtk_widget_set_margin_start(root, 18);
-    gtk_widget_set_margin_end(root, 18);
-    gtk_widget_set_margin_top(root, 16);
-    gtk_widget_set_margin_bottom(root, 16);
-
-    gtk_box_append(GTK_BOX(root), title);
-    gtk_box_append(GTK_BOX(root), description);
+    gtk_widget_set_valign(content, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(content), title);
+    gtk_box_append(GTK_BOX(content), description);
 
     gtk_box_set_homogeneous(GTK_BOX(outputs), TRUE);
     gtk_box_append(GTK_BOX(outputs),
@@ -696,11 +709,12 @@ static GtkWidget *receiver_build_content(ReceiverDialog *dialog)
      */
     gtk_box_append(GTK_BOX(content), scope);
 
+    gtk_widget_add_css_class(scroll, "td-page");
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
-                                   GTK_POLICY_AUTOMATIC,
+                                   GTK_POLICY_NEVER,
                                    GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_min_content_height(
-        GTK_SCROLLED_WINDOW(scroll), 220);
+        GTK_SCROLLED_WINDOW(scroll), 180);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), content);
     gtk_widget_set_hexpand(scroll, TRUE);
     gtk_widget_set_vexpand(scroll, TRUE);
@@ -708,12 +722,12 @@ static GtkWidget *receiver_build_content(ReceiverDialog *dialog)
 
     gtk_widget_set_hexpand(progress, TRUE);
     gtk_widget_set_visible(cancel, FALSE);
+    gtk_widget_set_valign(cancel, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(close, GTK_ALIGN_CENTER);
     gtk_box_append(GTK_BOX(footer), progress);
     gtk_box_append(GTK_BOX(footer), cancel);
     gtk_box_append(GTK_BOX(footer), close);
 
-    gtk_box_append(GTK_BOX(root),
-                   gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
     gtk_box_append(GTK_BOX(root), footer);
 
     g_signal_connect(cancel, "clicked",
@@ -759,11 +773,16 @@ void tdc_ui_receiver_dialog_present(TdcUiApp *app,
         g_object_set_data_full(G_OBJECT(window), RECEIVER_DATA_KEY,
                                dialog, g_free);
 
+        int parent_w = gtk_widget_get_width(GTK_WIDGET(app->window));
+        int parent_h = gtk_widget_get_height(GTK_WIDGET(app->window));
+        int dlg_w = parent_w > 560 ? MIN(700, parent_w - 32) : 640;
+        int dlg_h = parent_h > 440 ? MIN(640, parent_h - 48) : 492;
+
         gtk_window_set_title(window, "Test input");
         gtk_window_set_transient_for(window, GTK_WINDOW(app->window));
         gtk_window_set_destroy_with_parent(window, TRUE);
         gtk_window_set_modal(window, FALSE);
-        gtk_window_set_default_size(window, 710, 630);
+        gtk_window_set_default_size(window, MAX(dlg_w, 520), MAX(dlg_h, 400));
         gtk_window_set_resizable(window, TRUE);
 
         if (app->gtk_app != NULL) {
@@ -795,6 +814,16 @@ void tdc_ui_receiver_dialog_present(TdcUiApp *app,
     }
 
     gtk_window_present(window);
+
+    /* Clear any default text selection on selectable node identifiers. */
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (dialog->outputs[i].identifier != NULL) {
+            gtk_label_select_region(dialog->outputs[i].identifier, 0, 0);
+        }
+        if (dialog->outputs[i].node != NULL) {
+            gtk_label_select_region(dialog->outputs[i].node, 0, 0);
+        }
+    }
 
     focus = dialog->running
         ? dialog->cancel : dialog->outputs[initial_output].test;

@@ -17,6 +17,8 @@ struct TdcUiShell {
     GtkLabel *camera_name;
     GtkLabel *mic_name;
     GtkLabel *v4l2_name;
+    GtkWidget *v4l2_box;
+    GtkWidget *v4l2_dot;
     GtkWidget *v4l2_caption;
     GtkWidget *v4l2_copy;
     GtkLabel *v4l2_status;
@@ -30,6 +32,9 @@ struct TdcUiShell {
     bool notifications_stopped;
 
     guint notice_source;
+    guint compact_source;
+    bool pending_compact;
+    bool compact_active;
     char *notice;
     TdcStatusTone notice_tone;
 
@@ -265,6 +270,232 @@ void tdc_ui_set_accessible_name(GtkWidget *widget, const char *name)
     }
 }
 
+void tdc_ui_set_compact_layout(TdcUiApp *app, bool compact)
+{
+    if (app == NULL || app->root == NULL || app->shell == NULL) {
+        return;
+    }
+
+    if (app->shell->compact_active == compact) {
+        return;
+    }
+
+    app->shell->compact_active = compact;
+    if (compact) {
+        gtk_widget_add_css_class(app->root, "td-compact-layout");
+    } else {
+        gtk_widget_remove_css_class(app->root, "td-compact-layout");
+    }
+}
+
+/*
+ * Centered maximum-width wrapper for form pages and hidden-preview inspector.
+ */
+typedef struct TdcWidthClamp {
+    GtkWidget parent_instance;
+    GtkWidget *child;
+    int max_width;
+} TdcWidthClamp;
+
+typedef struct TdcWidthClampClass {
+    GtkWidgetClass parent_class;
+} TdcWidthClampClass;
+
+G_DEFINE_TYPE(TdcWidthClamp, tdc_width_clamp, GTK_TYPE_WIDGET)
+
+static GtkSizeRequestMode clamp_request_mode(GtkWidget *widget)
+{
+    (void)widget;
+    return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH;
+}
+
+static void clamp_measure(GtkWidget *widget,
+                          GtkOrientation orientation,
+                          int for_size,
+                          int *minimum,
+                          int *natural,
+                          int *minimum_baseline,
+                          int *natural_baseline)
+{
+    TdcWidthClamp *clamp = (TdcWidthClamp *)widget;
+    int child_min = 0;
+    int child_nat = 0;
+
+    if (clamp->child != NULL && gtk_widget_should_layout(clamp->child)) {
+        if (orientation == GTK_ORIENTATION_HORIZONTAL) {
+            gtk_widget_measure(clamp->child, orientation, for_size,
+                               &child_min, &child_nat, NULL, NULL);
+            if (clamp->max_width > 0) {
+                child_nat = MIN(MAX(child_min, child_nat),
+                                MAX(child_min, clamp->max_width));
+            }
+        } else {
+            int eff = for_size;
+            if (eff > 0 && clamp->max_width > 0 && eff > clamp->max_width) {
+                eff = clamp->max_width;
+            }
+            gtk_widget_measure(clamp->child, orientation, eff,
+                               &child_min, &child_nat, NULL, NULL);
+        }
+    }
+
+    *minimum = child_min;
+    *natural = MAX(child_min, child_nat);
+    if (minimum_baseline != NULL) {
+        *minimum_baseline = -1;
+    }
+    if (natural_baseline != NULL) {
+        *natural_baseline = -1;
+    }
+}
+
+static void clamp_allocate(GtkWidget *widget,
+                           int width,
+                           int height,
+                           int baseline)
+{
+    TdcWidthClamp *clamp = (TdcWidthClamp *)widget;
+
+    (void)baseline;
+
+    if (clamp->child == NULL || !gtk_widget_should_layout(clamp->child)) {
+        return;
+    }
+
+    int alloc_w = (clamp->max_width > 0 && width > clamp->max_width)
+        ? clamp->max_width : width;
+    int x = (width - alloc_w) / 2;
+    GtkAllocation alloc = {
+        .x = x,
+        .y = 0,
+        .width = MAX(alloc_w, 1),
+        .height = MAX(height, 1)
+    };
+
+    gtk_widget_size_allocate(clamp->child, &alloc, -1);
+}
+
+static void clamp_dispose(GObject *object)
+{
+    TdcWidthClamp *clamp = (TdcWidthClamp *)object;
+
+    if (clamp->child != NULL) {
+        gtk_widget_unparent(clamp->child);
+        clamp->child = NULL;
+    }
+
+    G_OBJECT_CLASS(tdc_width_clamp_parent_class)->dispose(object);
+}
+
+static void tdc_width_clamp_class_init(TdcWidthClampClass *klass)
+{
+    GtkWidgetClass *widget_class = GTK_WIDGET_CLASS(klass);
+
+    widget_class->get_request_mode = clamp_request_mode;
+    widget_class->measure = clamp_measure;
+    widget_class->size_allocate = clamp_allocate;
+    G_OBJECT_CLASS(klass)->dispose = clamp_dispose;
+}
+
+static void tdc_width_clamp_init(TdcWidthClamp *clamp)
+{
+    (void)clamp;
+}
+
+GtkWidget *tdc_ui_width_clamp_new(GtkWidget *child, int max_width)
+{
+    TdcWidthClamp *clamp = g_object_new(tdc_width_clamp_get_type(), NULL);
+
+    clamp->max_width = max_width;
+    clamp->child = child;
+    gtk_widget_set_hexpand(GTK_WIDGET(clamp), TRUE);
+    if (child != NULL) {
+        gtk_widget_set_parent(child, GTK_WIDGET(clamp));
+    }
+    return GTK_WIDGET(clamp);
+}
+
+static void dropdown_closed_setup(GtkSignalListItemFactory *factory,
+                                  GtkListItem *item,
+                                  gpointer user_data)
+{
+    int max_chars = GPOINTER_TO_INT(user_data);
+    GtkWidget *label = gtk_label_new("");
+
+    (void)factory;
+
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    if (max_chars > 0) {
+        gtk_label_set_max_width_chars(GTK_LABEL(label), max_chars);
+    }
+    gtk_widget_set_hexpand(label, TRUE);
+    gtk_list_item_set_child(item, label);
+}
+
+static void dropdown_popup_setup(GtkSignalListItemFactory *factory,
+                                 GtkListItem *item,
+                                 gpointer user_data)
+{
+    GtkWidget *label = gtk_label_new("");
+
+    (void)factory;
+    (void)user_data;
+
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 44);
+    gtk_list_item_set_child(item, label);
+}
+
+static void dropdown_item_bind(GtkSignalListItemFactory *factory,
+                               GtkListItem *item,
+                               gpointer user_data)
+{
+    GtkWidget *label = gtk_list_item_get_child(item);
+    GObject *obj = gtk_list_item_get_item(item);
+    const char *text = "";
+
+    (void)factory;
+    (void)user_data;
+
+    if (GTK_IS_STRING_OBJECT(obj)) {
+        text = gtk_string_object_get_string(GTK_STRING_OBJECT(obj));
+    }
+    if (GTK_IS_LABEL(label)) {
+        gtk_label_set_text(GTK_LABEL(label), text != NULL ? text : "");
+    }
+}
+
+void tdc_ui_dropdown_set_ellipsized(GtkDropDown *drop, int max_chars)
+{
+    GtkListItemFactory *closed_factory;
+    GtkListItemFactory *list_factory;
+
+    g_return_if_fail(GTK_IS_DROP_DOWN(drop));
+
+    closed_factory = gtk_signal_list_item_factory_new();
+    g_signal_connect(closed_factory, "setup",
+                     G_CALLBACK(dropdown_closed_setup),
+                     GINT_TO_POINTER(max_chars));
+    g_signal_connect(closed_factory, "bind",
+                     G_CALLBACK(dropdown_item_bind), NULL);
+
+    list_factory = gtk_signal_list_item_factory_new();
+    g_signal_connect(list_factory, "setup",
+                     G_CALLBACK(dropdown_popup_setup), NULL);
+    g_signal_connect(list_factory, "bind",
+                     G_CALLBACK(dropdown_item_bind), NULL);
+
+    gtk_drop_down_set_factory(drop, closed_factory);
+    gtk_drop_down_set_list_factory(drop, list_factory);
+
+    g_object_unref(closed_factory);
+    g_object_unref(list_factory);
+}
+
 /*
  * The navigation widget measures actual font-dependent child sizes.
  * Its height-for-width allocation supports a single status line,
@@ -272,6 +503,7 @@ void tdc_ui_set_accessible_name(GtkWidget *widget, const char *name)
  */
 typedef struct TdcNavigation {
     GtkWidget parent_instance;
+    TdcUiApp *app;
     GtkWidget *tabs;
     GtkWidget *status[UI_STATUS_COUNT];
 } TdcNavigation;
@@ -351,8 +583,8 @@ static NavLayout navigation_layout(TdcNavigation *nav, int width)
         : layout.row[0] + layout.row[1] + 2;
 
     layout.height = layout.below
-        ? layout.tabs_height + 6 + layout.status_height + 6
-        : MAX(layout.tabs_height + 6, layout.status_height + 4);
+        ? layout.tabs_height + 6 + layout.status_height + 8
+        : MAX(layout.tabs_height + 6, layout.status_height + 10);
 
     return layout;
 }
@@ -407,6 +639,19 @@ static void allocate_child(GtkWidget *child,
     gtk_widget_size_allocate(child, &allocation, -1);
 }
 
+static gboolean apply_pending_compact(gpointer user_data)
+{
+    TdcUiApp *app = user_data;
+
+    if (app != NULL && app->shell != NULL) {
+        app->shell->compact_source = 0u;
+        if (!app->closing) {
+            tdc_ui_set_compact_layout(app, app->shell->pending_compact);
+        }
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void navigation_allocate(GtkWidget *widget,
                                 int width,
                                 int height,
@@ -423,14 +668,26 @@ static void navigation_allocate(GtkWidget *widget,
 
     (void)baseline;
 
+    if (nav->app != NULL && nav->app->shell != NULL && !nav->app->closing) {
+        bool want_compact = width > 0 && width < 900;
+        if (want_compact != nav->app->shell->compact_active
+            && (nav->app->shell->compact_source == 0u
+                || nav->app->shell->pending_compact != want_compact)) {
+            nav->app->shell->pending_compact = want_compact;
+            if (nav->app->shell->compact_source == 0u) {
+                nav->app->shell->compact_source =
+                    g_idle_add(apply_pending_compact, nav->app);
+            }
+        }
+    }
+
     if (layout.below) {
-        tabs_y = 6;
+        tabs_y = 4;
         start_x = 0;
-        start_y = layout.tabs_height + 9;
+        start_y = layout.tabs_height + 8;
     } else {
         tabs_y = MAX(0, height - layout.tabs_height);
-        start_x = layout.tabs_width + 12
-            + MAX(0, width - layout.tabs_width - 12 - status_width) / 2;
+        start_x = MAX(layout.tabs_width + 12, width - status_width);
         start_y = MAX(0, (height - layout.status_height) / 2);
     }
 
@@ -587,7 +844,11 @@ static GtkWidget *build_navigation(TdcUiApp *app)
         g_object_new(tdc_navigation_get_type(), NULL);
     GtkWidget *tabs = gtk_stack_switcher_new();
 
+    nav->app = app;
     app->page_switcher = GTK_STACK_SWITCHER(tabs);
+
+    gtk_widget_set_hexpand(GTK_WIDGET(nav), TRUE);
+    gtk_widget_set_vexpand(GTK_WIDGET(nav), FALSE);
 
     gtk_stack_switcher_set_stack(app->page_switcher, app->page_stack);
     gtk_widget_add_css_class(tabs, "td-tabs");
@@ -618,10 +879,13 @@ static GtkWidget *selectable_label(const char *text)
 
     gtk_label_set_selectable(GTK_LABEL(label), TRUE);
     gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
-    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
-    gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
-    gtk_label_set_max_width_chars(GTK_LABEL(label), 32);
-    gtk_widget_set_hexpand(label, TRUE);
+    gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 28);
+    gtk_widget_set_hexpand(label, FALSE);
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    gtk_widget_set_valign(label, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(label, text);
     gtk_widget_add_css_class(label, "td-output-name");
 
     return label;
@@ -732,7 +996,9 @@ static GtkWidget *build_outputs(TdcUiApp *app)
     GtkWidget *strip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     GtkWidget *heading = gtk_label_new("Outputs");
     GtkWidget *grid = gtk_grid_new();
-    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *test_group = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     GtkWidget *camera;
     GtkWidget *mic;
     GtkWidget *camera_copy;
@@ -740,14 +1006,19 @@ static GtkWidget *build_outputs(TdcUiApp *app)
     GtkWidget *mute = gtk_check_button_new_with_label("Mute");
     GtkWidget *test = gtk_button_new_with_label("Test input");
     GtkWidget *test_result = gtk_label_new("Not checked");
+    GtkWidget *v4l2_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    GtkWidget *v4l2_dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     GtkWidget *v4l2_caption = gtk_label_new("V4L2");
+    GtkWidget *v4l2_status = gtk_label_new("Off");
 
     shell->output_grid = grid;
     shell->camera_name = GTK_LABEL(selectable_label("TuxDroid Camera"));
     shell->mic_name = GTK_LABEL(selectable_label("TuxDroid Microphone"));
     shell->v4l2_name = GTK_LABEL(selectable_label(""));
+    shell->v4l2_box = v4l2_box;
+    shell->v4l2_dot = v4l2_dot;
     shell->v4l2_caption = v4l2_caption;
-    shell->v4l2_status = GTK_LABEL(gtk_label_new(""));
+    shell->v4l2_status = GTK_LABEL(v4l2_status);
     shell->test_result = GTK_LABEL(test_result);
 
     app->mute_toggle = GTK_CHECK_BUTTON(mute);
@@ -756,14 +1027,20 @@ static GtkWidget *build_outputs(TdcUiApp *app)
     gtk_widget_add_css_class(strip, "td-output-strip");
     gtk_widget_add_css_class(heading, "td-section-title");
     gtk_widget_add_css_class(test_result, "td-secondary");
-    gtk_widget_add_css_class(v4l2_caption, "td-secondary");
+    gtk_widget_add_css_class(v4l2_dot, "td-status-dot");
+    gtk_widget_add_css_class(v4l2_caption, "td-status-category");
+    gtk_widget_add_css_class(v4l2_status, "td-status-value");
 
-    gtk_widget_set_valign(heading, GTK_ALIGN_START);
-    gtk_widget_set_margin_top(heading, 5);
-    gtk_widget_set_hexpand(grid, TRUE);
+    gtk_widget_set_hexpand(strip, TRUE);
+    gtk_widget_set_vexpand(strip, FALSE);
+    gtk_widget_set_valign(heading, GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(grid, FALSE);
+    gtk_widget_set_vexpand(grid, FALSE);
+    gtk_widget_set_valign(grid, GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(spacer, TRUE);
 
-    gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
-    gtk_grid_set_row_spacing(GTK_GRID(grid), 3);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 2);
 
     camera = make_status(app, &app->output_camera_status,
                          "Camera", TDC_STAGE_CAMERA_OUTPUT);
@@ -778,6 +1055,12 @@ static GtkWidget *build_outputs(TdcUiApp *app)
     shell->v4l2_copy = copy_button(app, shell->v4l2_name,
                                    "Copy V4L2 device path");
 
+    gtk_widget_set_valign(camera, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(mic, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(camera_copy, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(mic_copy, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(shell->v4l2_copy, GTK_ALIGN_CENTER);
+
     gtk_grid_attach(GTK_GRID(grid), camera, 0, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), GTK_WIDGET(shell->camera_name),
                     1, 0, 1, 1);
@@ -788,23 +1071,27 @@ static GtkWidget *build_outputs(TdcUiApp *app)
                     1, 1, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), mic_copy, 2, 1, 1, 1);
 
-    gtk_widget_set_halign(v4l2_caption, GTK_ALIGN_START);
-    gtk_widget_set_halign(GTK_WIDGET(shell->v4l2_status), GTK_ALIGN_START);
+    gtk_widget_set_size_request(v4l2_dot, 6, 6);
+    gtk_widget_set_halign(v4l2_dot, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(v4l2_dot, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(v4l2_box, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_start(v4l2_box, 4);
+    gtk_box_append(GTK_BOX(v4l2_box), v4l2_dot);
+    gtk_box_append(GTK_BOX(v4l2_box), v4l2_caption);
+    gtk_box_append(GTK_BOX(v4l2_box), v4l2_status);
 
-    gtk_grid_attach(GTK_GRID(grid), v4l2_caption, 0, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), v4l2_box, 0, 2, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), GTK_WIDGET(shell->v4l2_name),
                     1, 2, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), shell->v4l2_copy, 2, 2, 1, 1);
-    gtk_grid_attach(GTK_GRID(grid), GTK_WIDGET(shell->v4l2_status),
-                    0, 3, 3, 1);
 
-    gtk_widget_set_visible(v4l2_caption, FALSE);
+    gtk_widget_set_visible(v4l2_box, FALSE);
     gtk_widget_set_visible(GTK_WIDGET(shell->v4l2_name), FALSE);
     gtk_widget_set_visible(shell->v4l2_copy, FALSE);
-    gtk_widget_set_visible(GTK_WIDGET(shell->v4l2_status), FALSE);
 
-    gtk_label_set_xalign(GTK_LABEL(test_result), 0.0f);
-    gtk_label_set_wrap(GTK_LABEL(test_result), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(test_result), 0.5f);
+    gtk_label_set_single_line_mode(GTK_LABEL(test_result), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(test_result), PANGO_ELLIPSIZE_END);
     gtk_label_set_max_width_chars(GTK_LABEL(test_result), 22);
 
     tdc_ui_set_accessible_name(mute, "Mute virtual microphone output");
@@ -818,13 +1105,17 @@ static GtkWidget *build_outputs(TdcUiApp *app)
 
     gtk_widget_set_valign(mute, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(actions, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(test_group, GTK_ALIGN_CENTER);
+    gtk_widget_add_css_class(test, "td-compact");
 
-    gtk_box_append(GTK_BOX(actions), test);
-    gtk_box_append(GTK_BOX(actions), test_result);
+    gtk_box_append(GTK_BOX(test_group), test);
+    gtk_box_append(GTK_BOX(test_group), test_result);
+    gtk_box_append(GTK_BOX(actions), mute);
+    gtk_box_append(GTK_BOX(actions), test_group);
 
     gtk_box_append(GTK_BOX(strip), heading);
     gtk_box_append(GTK_BOX(strip), grid);
-    gtk_box_append(GTK_BOX(strip), mute);
+    gtk_box_append(GTK_BOX(strip), spacer);
     gtk_box_append(GTK_BOX(strip), actions);
 
     g_signal_connect(mute, "toggled", G_CALLBACK(on_mute_toggled), app);
@@ -926,14 +1217,14 @@ static void sync_outputs(TdcUiApp *app,
                        test_label(snap->receiver_test));
     tdc_ui_set_tone(GTK_WIDGET(shell->test_result), test_tone);
 
-    gtk_widget_set_visible(shell->v4l2_caption, compatibility);
+    gtk_widget_set_visible(shell->v4l2_box, compatibility);
     gtk_widget_set_visible(GTK_WIDGET(shell->v4l2_name), compatibility);
     gtk_widget_set_visible(shell->v4l2_copy, compatibility);
-    gtk_widget_set_visible(GTK_WIDGET(shell->v4l2_status), compatibility);
 
     if (compatibility) {
         if (g_strcmp0(gtk_label_get_text(shell->v4l2_name), device) != 0) {
             gtk_label_set_text(shell->v4l2_name, device);
+            gtk_widget_set_tooltip_text(GTK_WIDGET(shell->v4l2_name), device);
         }
 
         gtk_widget_set_sensitive(shell->v4l2_copy, device[0] != '\0');
@@ -960,6 +1251,7 @@ static void sync_outputs(TdcUiApp *app,
 
         gtk_label_set_text(shell->v4l2_status,
                            v4l2_label(snap->v4l2.state));
+        tdc_ui_set_tone(shell->v4l2_dot, v4l2_tone);
         tdc_ui_set_tone(GTK_WIDGET(shell->v4l2_status), v4l2_tone);
     }
 }
@@ -1205,7 +1497,7 @@ static void on_details_clicked(GtkButton *button, gpointer user_data)
 
 static GtkWidget *build_action_band(TdcUiApp *app)
 {
-    GtkWidget *band = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
+    GtkWidget *band = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     GtkWidget *message = gtk_label_new("Ready to start.");
     GtkWidget *details = gtk_button_new_with_label("Details");
     GtkWidget *primary = gtk_button_new_with_label("Start Capture");
@@ -1218,9 +1510,14 @@ static GtkWidget *build_action_band(TdcUiApp *app)
     gtk_widget_add_css_class(message, "td-operation-message");
     gtk_widget_add_css_class(primary, "td-primary-action");
 
+    gtk_widget_set_hexpand(band, TRUE);
+    gtk_widget_set_vexpand(band, FALSE);
+
     gtk_label_set_xalign(GTK_LABEL(message), 0.0f);
     gtk_label_set_wrap(GTK_LABEL(message), TRUE);
-    gtk_label_set_wrap_mode(GTK_LABEL(message), PANGO_WRAP_WORD);
+    gtk_label_set_wrap_mode(GTK_LABEL(message), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_ellipsize(GTK_LABEL(message), PANGO_ELLIPSIZE_END);
+    gtk_label_set_lines(GTK_LABEL(message), 2);
     gtk_label_set_max_width_chars(GTK_LABEL(message), 88);
 
     gtk_widget_set_hexpand(message, TRUE);
@@ -1445,6 +1742,7 @@ static void sync_action_band(TdcUiApp *app,
 
     if (g_strcmp0(gtk_label_get_text(app->operation_label), message) != 0) {
         gtk_label_set_text(app->operation_label, message);
+        gtk_widget_set_tooltip_text(GTK_WIDGET(app->operation_label), message);
     }
 
     tdc_ui_set_tone(GTK_WIDGET(app->operation_label), tone);
@@ -1829,6 +2127,11 @@ static void on_page_changed(GObject *object,
     page = visible_page(app);
     app->shell->current_page = page;
 
+    if (app->output_strip != NULL) {
+        gtk_widget_set_visible(app->output_strip,
+                               page == TDC_UI_PAGE_CAPTURE);
+    }
+
     tdc_ui_preview_widget_update_visibility(app);
     tdc_ui_refresh_all(app);
 
@@ -1893,6 +2196,7 @@ static void focus_region(TdcUiApp *app, bool backward)
             % UI_REGION_COUNT;
 
         if (regions[index] != NULL
+            && gtk_widget_get_visible(regions[index])
             && gtk_widget_child_focus(regions[index],
                                       backward ? GTK_DIR_TAB_BACKWARD
                                                : GTK_DIR_TAB_FORWARD)) {
@@ -2045,7 +2349,14 @@ static gboolean on_window_key(GtkEventControllerKey *controller,
 
         case GDK_KEY_v:
             tdc_ui_show_page(app, TDC_UI_PAGE_CAPTURE);
-            if (app->video_source != NULL) {
+            if (app->video_source_screen != NULL
+                && GTK_IS_TOGGLE_BUTTON(app->video_source_screen)
+                && gtk_toggle_button_get_active(
+                    GTK_TOGGLE_BUTTON(app->video_source_screen))) {
+                gtk_widget_grab_focus(app->video_source_screen);
+            } else if (app->video_source_camera != NULL) {
+                gtk_widget_grab_focus(app->video_source_camera);
+            } else if (app->video_source != NULL) {
                 gtk_widget_grab_focus(app->video_source);
             }
             return TRUE;
@@ -2133,8 +2444,8 @@ static void load_geometry(TdcUiShell *shell)
     GKeyFile *file = g_key_file_new();
     char *path = geometry_path();
 
-    shell->saved_width = 1040;
-    shell->saved_height = 700;
+    shell->saved_width = 1120;
+    shell->saved_height = 720;
     shell->saved_maximized = false;
 
     if (g_key_file_load_from_file(file, path, G_KEY_FILE_NONE, NULL)) {
@@ -2257,6 +2568,11 @@ static void begin_shutdown(TdcUiApp *app)
         shell->notice_source = 0u;
     }
 
+    if (shell->compact_source != 0u) {
+        g_source_remove(shell->compact_source);
+        shell->compact_source = 0u;
+    }
+
     tdc_ui_preview_widget_shutdown(app);
 
     if (app->receiver_dialog != NULL) {
@@ -2357,6 +2673,7 @@ TdcUiApp *tdc_ui_app_create(GtkApplication *gtk_app,
     gtk_widget_set_size_request(window, 800, 540);
 
     app->root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(app->root, "td-root");
     gtk_window_set_child(GTK_WINDOW(window), app->root);
 
     tdc_ui_theme_init(app, css_path);

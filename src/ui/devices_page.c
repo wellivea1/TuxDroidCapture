@@ -114,6 +114,8 @@ struct DevicesPage {
     GtkLabel *serial;
     GtkLabel *transport_id;
     GtkWidget *wireless;
+    GtkSizeGroup *transport_group;
+    GtkSizeGroup *action_group;
     DeviceRow rows[TDC_MAX_DEVICES];
     TdcTransportSelection inspected;
     TdcTransportSelection previous_selected;
@@ -144,9 +146,9 @@ static GtkWidget *devices_note(const char *text)
     GtkWidget *label = devices_label(text);
 
     gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_max_width_chars(GTK_LABEL(label), 58);
-    gtk_widget_add_css_class(label, "dim-label");
-    gtk_widget_add_css_class(label, "td-muted");
+    gtk_widget_add_css_class(label, "td-hint");
     return label;
 }
 
@@ -154,7 +156,6 @@ static GtkWidget *devices_heading(const char *text)
 {
     GtkWidget *label = devices_label(text);
 
-    gtk_widget_add_css_class(label, "heading");
     gtk_widget_add_css_class(label, "td-section-title");
     gtk_widget_set_hexpand(label, TRUE);
     return label;
@@ -348,6 +349,7 @@ static GtkWidget *endpoint_picker_new(EndpointPicker *picker)
     GtkStringList *model = gtk_string_list_new(NULL);
 
     picker->drop = gtk_drop_down_new(G_LIST_MODEL(model), NULL);
+    tdc_ui_dropdown_set_ellipsized(GTK_DROP_DOWN(picker->drop), 28);
     gtk_widget_set_hexpand(picker->drop, TRUE);
     tdc_ui_set_accessible_name(picker->drop, "Choose a wireless endpoint");
     return picker->drop;
@@ -655,18 +657,15 @@ static QrSession *qr_new(TdcUiApp *app)
     gtk_menu_button_set_label(GTK_MENU_BUTTON(qr->button), "Pair with QR");
     gtk_widget_set_valign(qr->button, GTK_ALIGN_CENTER);
     tdc_ui_set_accessible_name(qr->button, "Pair with QR");
-    gtk_widget_set_margin_top(box, 12);
-    gtk_widget_set_margin_bottom(box, 12);
-    gtk_widget_set_margin_start(box, 12);
-    gtk_widget_set_margin_end(box, 12);
-    gtk_widget_set_size_request(box, 300, -1);
+    gtk_widget_add_css_class(popover, "td-pair-popover");
+    gtk_widget_add_css_class(GTK_WIDGET(qr->countdown), "td-countdown");
+    gtk_widget_set_size_request(box, 276, -1);
 
     instructions = devices_note(
         "On your phone, open Developer options → Wireless debugging → "
         "Pair device with QR code.");
     gtk_label_set_max_width_chars(GTK_LABEL(instructions), 36);
     gtk_label_set_max_width_chars(qr->status, 36);
-    gtk_widget_set_size_request(qr->image, 240, 240);
     gtk_widget_set_halign(qr->image, GTK_ALIGN_CENTER);
     gtk_widget_set_visible(qr->image, FALSE);
     gtk_widget_set_visible(qr->regenerate, FALSE);
@@ -685,7 +684,8 @@ static QrSession *qr_new(TdcUiApp *app)
     gtk_popover_set_child(qr->popover, box);
     gtk_menu_button_set_popover(GTK_MENU_BUTTON(qr->button), popover);
 
-    g_signal_connect(popover, "map", G_CALLBACK(qr_mapped), qr);
+    /* Connect after so wireless_qr_opened() clears inline/manual forms first. */
+    g_signal_connect_after(popover, "map", G_CALLBACK(qr_mapped), qr);
     g_signal_connect(popover, "unmap", G_CALLBACK(qr_unmapped), qr);
     g_signal_connect(qr->cancel, "clicked",
                      G_CALLBACK(qr_clicked_cancel), qr);
@@ -964,17 +964,28 @@ static void wireless_changed(GtkEditable *editable, gpointer data)
     if (GTK_WIDGET(editable) == wireless->connect_address
         || GTK_WIDGET(editable) == wireless->pair_address
         || GTK_WIDGET(editable) == wireless->post_pair_address) {
-        bool optional = GTK_WIDGET(editable) == wireless->post_pair_address;
-        bool valid = manual_address_valid(GTK_WIDGET(editable), optional);
-        bool nonempty = gtk_editable_get_text(editable)[0] != '\0';
+        GtkWidget *fields[3] = {
+            wireless->connect_address,
+            wireless->pair_address,
+            wireless->post_pair_address
+        };
+        bool any_invalid = false;
 
-        if (!valid && nonempty) {
-            gtk_widget_add_css_class(GTK_WIDGET(editable), "error");
-        } else {
-            gtk_widget_remove_css_class(GTK_WIDGET(editable), "error");
+        for (size_t i = 0; i < G_N_ELEMENTS(fields); ++i) {
+            bool optional = (i == 2u);
+            const char *txt = gtk_editable_get_text(GTK_EDITABLE(fields[i]));
+            bool nonempty = txt[0] != '\0';
+            bool valid = manual_address_valid(fields[i], optional);
+
+            if (!valid && nonempty) {
+                gtk_widget_add_css_class(fields[i], "error");
+                any_invalid = true;
+            } else {
+                gtk_widget_remove_css_class(fields[i], "error");
+            }
         }
 
-        gtk_widget_set_visible(wireless->manual_error, !valid && nonempty);
+        gtk_widget_set_visible(wireless->manual_error, any_invalid);
     }
 
     wireless_validate(wireless);
@@ -1124,6 +1135,8 @@ static void pair_form_init(PairForm *form, Wireless *wireless, bool manual)
     gtk_editable_set_enable_undo(GTK_EDITABLE(form->entry), FALSE);
     gtk_editable_set_width_chars(GTK_EDITABLE(form->entry), 8);
     gtk_editable_set_max_width_chars(GTK_EDITABLE(form->entry), 10);
+    gtk_widget_set_hexpand(form->entry, FALSE);
+    gtk_widget_set_halign(form->entry, GTK_ALIGN_START);
 
     delegate = gtk_editable_get_delegate(GTK_EDITABLE(form->entry));
     if (delegate == NULL) {
@@ -1389,12 +1402,14 @@ static void nearby_build(Wireless *wireless, NearbyRow *row)
     row->state = GTK_LABEL(devices_note(""));
     row->action = devices_button("Connect");
 
-    gtk_widget_add_css_class(row->box, "td-device-row");
+    gtk_widget_add_css_class(row->box, "td-wireless-row");
     gtk_widget_add_css_class(badge, "td-badge");
+    gtk_widget_set_valign(badge, GTK_ALIGN_CENTER);
     gtk_widget_set_hexpand(labels, TRUE);
+    gtk_label_set_single_line_mode(row->name, TRUE);
     gtk_label_set_ellipsize(row->name, PANGO_ELLIPSIZE_END);
-    gtk_label_set_max_width_chars(row->name, 34);
-    gtk_label_set_max_width_chars(row->state, 32);
+    gtk_label_set_max_width_chars(row->name, 30);
+    gtk_label_set_max_width_chars(row->state, 30);
 
     gtk_box_append(GTK_BOX(labels), GTK_WIDGET(row->name));
     gtk_box_append(GTK_BOX(labels), GTK_WIDGET(row->state));
@@ -1563,6 +1578,7 @@ static void nearby_sync(Wireless *wireless, const TdcStateSnapshot *snap)
         nearby_update_sensitive(row);
     }
 
+    gtk_widget_set_visible(wireless->list, visible != 0);
     gtk_widget_set_visible(wireless->empty, visible == 0);
 }
 
@@ -1644,13 +1660,14 @@ static void wireless_unmapped(GtkWidget *widget, gpointer data)
     code_clear(&wireless->manual_form);
 }
 
-static void wireless_qr_opened(GtkWidget *widget, gpointer data)
+static void wireless_qr_opened(GtkWidget *popover, gpointer user_data)
 {
-    Wireless *wireless = data;
+    GtkWidget *root = GTK_WIDGET(user_data);
+    Wireless *wireless = g_object_get_data(G_OBJECT(root), "td-wireless");
 
-    (void)widget;
+    (void)popover;
 
-    if (!wireless->app->syncing && !wireless->app->closing) {
+    if (wireless != NULL && !wireless->app->syncing && !wireless->app->closing) {
         wireless_close_inline(wireless);
         code_clear(&wireless->manual_form);
     }
@@ -1685,6 +1702,8 @@ G_GNUC_INTERNAL GtkWidget *tdc_ui_wireless_new(TdcUiApp *app, GtkBox *actions)
     refresh = devices_refresh_button(app, "Refresh",
                                      TDC_CMD_REFRESH_DISCOVERY);
     gtk_button_set_has_frame(GTK_BUTTON(refresh), FALSE);
+    gtk_widget_add_css_class(refresh, "flat");
+    gtk_widget_add_css_class(refresh, "td-flat-action");
     gtk_widget_set_tooltip_text(refresh, "Refresh wireless discovery");
     tdc_ui_set_accessible_name(refresh, "Refresh wireless discovery");
     gtk_box_append(GTK_BOX(header), refresh);
@@ -1724,7 +1743,7 @@ G_GNUC_INTERNAL GtkWidget *tdc_ui_wireless_new(TdcUiApp *app, GtkBox *actions)
     g_signal_connect(root, "unmap", G_CALLBACK(wireless_unmapped), wireless);
     g_signal_connect_object(wireless->qr->popover, "map",
                             G_CALLBACK(wireless_qr_opened),
-                            G_OBJECT(root), G_CONNECT_SWAPPED);
+                            G_OBJECT(root), 0);
 
     wireless_validate(wireless);
     return root;
@@ -2140,6 +2159,7 @@ static void devices_build_row(DevicesPage *page, DeviceRow *row)
 {
     GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *labels = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 
     row->owner = page;
     row->row = gtk_list_box_row_new();
@@ -2153,26 +2173,48 @@ static void devices_build_row(DevicesPage *page, DeviceRow *row)
 
     g_object_set_data(G_OBJECT(row->row), "td-transport-row", row);
     gtk_widget_add_css_class(row->row, "td-device-row");
+    gtk_widget_add_css_class(GTK_WIDGET(row->name), "td-row-text");
     gtk_widget_add_css_class(GTK_WIDGET(row->transport), "td-badge");
-    gtk_widget_add_css_class(GTK_WIDGET(row->marker), "td-badge");
+    gtk_widget_add_css_class(GTK_WIDGET(row->authorization), "td-row-text");
+    gtk_widget_add_css_class(GTK_WIDGET(row->marker), "td-hint");
+    gtk_widget_add_css_class(GTK_WIDGET(row->marker), "td-row-text");
+    gtk_widget_add_css_class(row->select, "td-compact");
+    gtk_widget_add_css_class(row->probe, "td-compact");
+    gtk_widget_add_css_class(row->disconnect, "td-compact");
+
     gtk_widget_set_hexpand(labels, TRUE);
+    gtk_widget_set_valign(labels, GTK_ALIGN_CENTER);
+    gtk_label_set_single_line_mode(row->name, TRUE);
     gtk_label_set_ellipsize(row->name, PANGO_ELLIPSIZE_END);
-    gtk_label_set_max_width_chars(row->name, 42);
-    gtk_widget_set_size_request(GTK_WIDGET(row->transport), 62, -1);
-    gtk_widget_set_size_request(GTK_WIDGET(row->authorization), 112, -1);
-    gtk_widget_set_margin_start(line, 8);
-    gtk_widget_set_margin_end(line, 8);
-    gtk_widget_set_margin_top(line, 5);
-    gtk_widget_set_margin_bottom(line, 5);
+    gtk_label_set_max_width_chars(row->name, 30);
+    gtk_label_set_single_line_mode(row->marker, TRUE);
+    gtk_label_set_single_line_mode(row->transport, TRUE);
+    gtk_label_set_single_line_mode(row->authorization, TRUE);
+    gtk_widget_set_valign(GTK_WIDGET(row->transport), GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(GTK_WIDGET(row->authorization), GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(actions, GTK_ALIGN_CENTER);
+    gtk_widget_set_halign(actions, GTK_ALIGN_END);
+    gtk_label_set_xalign(row->transport, 0.5f);
+    gtk_widget_set_size_request(GTK_WIDGET(row->transport), 48, -1);
+    gtk_widget_set_size_request(GTK_WIDGET(row->authorization), 92, -1);
+    if (page->transport_group != NULL) {
+        gtk_size_group_add_widget(page->transport_group,
+                                  GTK_WIDGET(row->transport));
+    }
+    if (page->action_group != NULL) {
+        gtk_size_group_add_widget(page->action_group, actions);
+    }
 
     gtk_box_append(GTK_BOX(labels), GTK_WIDGET(row->name));
     gtk_box_append(GTK_BOX(labels), GTK_WIDGET(row->marker));
+    gtk_box_append(GTK_BOX(actions), row->select);
+    gtk_box_append(GTK_BOX(actions), row->probe);
+    gtk_box_append(GTK_BOX(actions), row->disconnect);
+
     gtk_box_append(GTK_BOX(line), labels);
     gtk_box_append(GTK_BOX(line), GTK_WIDGET(row->transport));
     gtk_box_append(GTK_BOX(line), GTK_WIDGET(row->authorization));
-    gtk_box_append(GTK_BOX(line), row->select);
-    gtk_box_append(GTK_BOX(line), row->probe);
-    gtk_box_append(GTK_BOX(line), row->disconnect);
+    gtk_box_append(GTK_BOX(line), actions);
     gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row->row), line);
     gtk_list_box_append(GTK_LIST_BOX(page->list), row->row);
 
@@ -2441,11 +2483,187 @@ static GtkWidget *devices_usb_setup(TdcUiApp *app)
     return expander;
 }
 
+/*
+ * Responsive two-column / stacked Devices layout:
+ *  - Side-by-side (57% Connected / 43% Wireless, 16px gutter) when width >= 920px.
+ *  - Stacked vertical single column below 920px (zero horizontal overflow).
+ */
+typedef struct TdcDevicesGrid {
+    GtkWidget parent_instance;
+    GtkWidget *left;
+    GtkWidget *right;
+} TdcDevicesGrid;
+
+typedef struct TdcDevicesGridClass {
+    GtkWidgetClass parent_class;
+} TdcDevicesGridClass;
+
+G_DEFINE_TYPE(TdcDevicesGrid, tdc_devices_grid, GTK_TYPE_WIDGET)
+
+static GtkSizeRequestMode devices_grid_request_mode(GtkWidget *widget)
+{
+    (void)widget;
+    return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH;
+}
+
+static void devices_grid_measure(GtkWidget *widget,
+                                 GtkOrientation orientation,
+                                 int for_size,
+                                 int *minimum,
+                                 int *natural,
+                                 int *minimum_baseline,
+                                 int *natural_baseline)
+{
+    TdcDevicesGrid *grid = (TdcDevicesGrid *)widget;
+    int lmin = 0, lnat = 0, rmin = 0, rnat = 0;
+
+    if (orientation == GTK_ORIENTATION_HORIZONTAL) {
+        if (grid->left != NULL) {
+            gtk_widget_measure(grid->left, orientation, -1,
+                               &lmin, &lnat, NULL, NULL);
+        }
+        if (grid->right != NULL) {
+            gtk_widget_measure(grid->right, orientation, -1,
+                               &rmin, &rnat, NULL, NULL);
+        }
+        *minimum = MAX(lmin, rmin);
+        *natural = MAX(*minimum, lnat + 16 + rnat);
+    } else {
+        bool two_col = for_size >= 920;
+        if (two_col) {
+            int lw = (int)((double)(for_size - 16) * 0.57);
+            int rw = MAX(1, for_size - 16 - lw);
+            if (grid->left != NULL) {
+                gtk_widget_measure(grid->left, orientation, lw,
+                                   &lmin, &lnat, NULL, NULL);
+            }
+            if (grid->right != NULL) {
+                gtk_widget_measure(grid->right, orientation, rw,
+                                   &rmin, &rnat, NULL, NULL);
+            }
+            *minimum = MAX(lmin, rmin);
+            *natural = MAX(lnat, rnat);
+        } else {
+            int w = for_size > 0 ? for_size : -1;
+            if (grid->left != NULL) {
+                gtk_widget_measure(grid->left, orientation, w,
+                                   &lmin, &lnat, NULL, NULL);
+            }
+            if (grid->right != NULL) {
+                gtk_widget_measure(grid->right, orientation, w,
+                                   &rmin, &rnat, NULL, NULL);
+            }
+            *minimum = lmin + 12 + rmin;
+            *natural = lnat + 12 + rnat;
+        }
+        *natural = MAX(*minimum, *natural);
+    }
+
+    if (minimum_baseline != NULL) {
+        *minimum_baseline = -1;
+    }
+    if (natural_baseline != NULL) {
+        *natural_baseline = -1;
+    }
+}
+
+static void devices_grid_allocate(GtkWidget *widget,
+                                  int width,
+                                  int height,
+                                  int baseline)
+{
+    TdcDevicesGrid *grid = (TdcDevicesGrid *)widget;
+
+    (void)baseline;
+
+    if (width >= 920) {
+        int lw = (int)((double)(width - 16) * 0.57);
+        int rw = MAX(1, width - 16 - lw);
+        int lh_min = 0, lh_nat = 0, rh_min = 0, rh_nat = 0;
+
+        if (grid->left != NULL) {
+            gtk_widget_measure(grid->left, GTK_ORIENTATION_VERTICAL, lw,
+                               &lh_min, &lh_nat, NULL, NULL);
+            GtkAllocation la = { 0, 0, MAX(lw, 1), MAX(height, MAX(lh_min, lh_nat)) };
+            gtk_widget_size_allocate(grid->left, &la, -1);
+        }
+        if (grid->right != NULL) {
+            gtk_widget_measure(grid->right, GTK_ORIENTATION_VERTICAL, rw,
+                               &rh_min, &rh_nat, NULL, NULL);
+            GtkAllocation ra = { lw + 16, 0, MAX(rw, 1), MAX(height, MAX(rh_min, rh_nat)) };
+            gtk_widget_size_allocate(grid->right, &ra, -1);
+        }
+    } else {
+        int lh_min = 0, lh_nat = 0, rh_min = 0, rh_nat = 0;
+        int lh = 0;
+
+        if (grid->left != NULL) {
+            gtk_widget_measure(grid->left, GTK_ORIENTATION_VERTICAL, width,
+                               &lh_min, &lh_nat, NULL, NULL);
+            lh = MAX(lh_min, lh_nat);
+            GtkAllocation la = { 0, 0, MAX(width, 1), MAX(lh, 1) };
+            gtk_widget_size_allocate(grid->left, &la, -1);
+        }
+        if (grid->right != NULL) {
+            gtk_widget_measure(grid->right, GTK_ORIENTATION_VERTICAL, width,
+                               &rh_min, &rh_nat, NULL, NULL);
+            int rh = MAX(rh_min, rh_nat);
+            GtkAllocation ra = { 0, lh + 12, MAX(width, 1), MAX(rh, 1) };
+            gtk_widget_size_allocate(grid->right, &ra, -1);
+        }
+    }
+}
+
+static void devices_grid_dispose(GObject *object)
+{
+    TdcDevicesGrid *grid = (TdcDevicesGrid *)object;
+
+    if (grid->left != NULL) {
+        gtk_widget_unparent(grid->left);
+        grid->left = NULL;
+    }
+    if (grid->right != NULL) {
+        gtk_widget_unparent(grid->right);
+        grid->right = NULL;
+    }
+
+    G_OBJECT_CLASS(tdc_devices_grid_parent_class)->dispose(object);
+}
+
+static void tdc_devices_grid_class_init(TdcDevicesGridClass *klass)
+{
+    GtkWidgetClass *widget_class = GTK_WIDGET_CLASS(klass);
+
+    widget_class->get_request_mode = devices_grid_request_mode;
+    widget_class->measure = devices_grid_measure;
+    widget_class->size_allocate = devices_grid_allocate;
+    G_OBJECT_CLASS(klass)->dispose = devices_grid_dispose;
+}
+
+static void tdc_devices_grid_init(TdcDevicesGrid *grid)
+{
+    gtk_widget_set_hexpand(GTK_WIDGET(grid), TRUE);
+    gtk_widget_set_valign(GTK_WIDGET(grid), GTK_ALIGN_START);
+}
+
+static void devices_page_free(gpointer data)
+{
+    DevicesPage *page = data;
+
+    g_clear_object(&page->transport_group);
+    g_clear_object(&page->action_group);
+    g_free(page);
+}
+
 GtkWidget *tdc_ui_devices_page_create(TdcUiApp *app)
 {
     DevicesPage *page = g_new0(DevicesPage, 1);
     GtkWidget *root = gtk_scrolled_window_new();
-    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    TdcDevicesGrid *columns =
+        g_object_new(tdc_devices_grid_get_type(), NULL);
+    GtkWidget *left = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *right = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *refresh;
     GtkWidget *check;
@@ -2454,28 +2672,28 @@ GtkWidget *tdc_ui_devices_page_create(TdcUiApp *app)
     page->app = app;
     page->list = gtk_list_box_new();
     page->empty = devices_note("No Android device detected.");
-    g_object_set_data_full(G_OBJECT(root), "td-devices-page", page, g_free);
+    page->transport_group = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
+    page->action_group = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
+    g_object_set_data_full(G_OBJECT(root), "td-devices-page",
+                           page, devices_page_free);
 
     gtk_widget_add_css_class(root, "td-page");
     gtk_widget_add_css_class(root, "td-devices-page");
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(root),
-                                   GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_width(
+        GTK_SCROLLED_WINDOW(root), FALSE);
+    gtk_scrolled_window_set_propagate_natural_height(
+        GTK_SCROLLED_WINDOW(root), FALSE);
     gtk_widget_set_hexpand(root, TRUE);
     gtk_widget_set_vexpand(root, TRUE);
-    gtk_widget_set_margin_start(content, 12);
-    gtk_widget_set_margin_end(content, 12);
-    gtk_widget_set_margin_top(content, 12);
-    gtk_widget_set_margin_bottom(content, 12);
 
-    gtk_box_append(GTK_BOX(header), devices_heading("Connected devices"));
-    refresh = devices_refresh_button(app, "Refresh devices",
-                                      TDC_CMD_REFRESH_DEVICES);
-    gtk_box_append(GTK_BOX(header), refresh);
-    page->wireless = tdc_ui_wireless_new(app, GTK_BOX(header));
-    gtk_box_append(GTK_BOX(content), header);
+    gtk_widget_set_valign(outer, GTK_ALIGN_START);
+    gtk_widget_set_vexpand(outer, FALSE);
 
     conflict_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     page->conflict = conflict_box;
+    gtk_widget_add_css_class(conflict_box, "td-banner");
     check = devices_refresh_button(app, "Check again", TDC_CMD_CHECK_ADB);
     {
         GtkWidget *message = devices_note(
@@ -2488,7 +2706,16 @@ GtkWidget *tdc_ui_devices_page_create(TdcUiApp *app)
     }
     gtk_box_append(GTK_BOX(conflict_box), check);
     gtk_widget_set_visible(conflict_box, FALSE);
-    gtk_box_append(GTK_BOX(content), conflict_box);
+    gtk_box_append(GTK_BOX(outer), conflict_box);
+
+    /* Left column: Connected devices, details, USB setup */
+    gtk_widget_add_css_class(left, "td-section");
+    gtk_widget_set_valign(left, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(header), devices_heading("Connected devices"));
+    refresh = devices_refresh_button(app, "Refresh devices",
+                                      TDC_CMD_REFRESH_DEVICES);
+    gtk_box_append(GTK_BOX(header), refresh);
+    gtk_box_append(GTK_BOX(left), header);
 
     gtk_widget_add_css_class(page->list, "td-device-list");
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(page->list),
@@ -2504,13 +2731,24 @@ GtkWidget *tdc_ui_devices_page_create(TdcUiApp *app)
     g_signal_connect(page->list, "row-activated",
                      G_CALLBACK(devices_row_activated), page);
 
-    gtk_box_append(GTK_BOX(content), page->list);
-    gtk_box_append(GTK_BOX(content), page->empty);
-    gtk_box_append(GTK_BOX(content), devices_usb_setup(app));
-    gtk_box_append(GTK_BOX(content), devices_build_details(page));
-    devices_separator(content);
-    gtk_box_append(GTK_BOX(content), page->wireless);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(root), content);
+    gtk_box_append(GTK_BOX(left), page->list);
+    gtk_box_append(GTK_BOX(left), page->empty);
+    gtk_box_append(GTK_BOX(left), devices_build_details(page));
+    gtk_box_append(GTK_BOX(left), devices_usb_setup(app));
+
+    /* Right column: Nearby wireless & QR pairing & Manual IP:port */
+    gtk_widget_add_css_class(right, "td-section");
+    gtk_widget_set_valign(right, GTK_ALIGN_START);
+    page->wireless = tdc_ui_wireless_new(app, NULL);
+    gtk_box_append(GTK_BOX(right), page->wireless);
+
+    columns->left = left;
+    columns->right = right;
+    gtk_widget_set_parent(left, GTK_WIDGET(columns));
+    gtk_widget_set_parent(right, GTK_WIDGET(columns));
+
+    gtk_box_append(GTK_BOX(outer), GTK_WIDGET(columns));
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(root), outer);
 
     return root;
 }

@@ -12,6 +12,9 @@ struct TdcUiPreview {
     TdcUiApp *app;
 
     GtkWidget *root;
+    GtkWidget *header;
+    GtkLabel *header_title;
+    GtkWidget *body;
     GtkDrawingArea *canvas;
     GtkPicture *picture;
     GtkWidget *placeholder;
@@ -26,6 +29,7 @@ struct TdcUiPreview {
     GtkButton *reset;
     GtkAdjustment *zoom_adjustment;
     GtkGestureDrag *drag;
+    char last_zoom_label[24];
 
     GdkSurface *surface;
     GdkTexture *texture;
@@ -260,7 +264,10 @@ static void update_placeholder(TdcUiPreview *preview,
         set_placeholder(preview, "Stopping capture…", NULL, false);
     } else if (snap->session == TDC_SESSION_FAILED) {
         set_placeholder(preview, "Capture failed",
-                        tdc_ui_error_label(snap->session_error), false);
+                        snap->session_error != TDC_OK
+                            ? tdc_ui_error_label(snap->session_error)
+                            : "Capture failed.",
+                        false);
     } else if (snap->session != TDC_SESSION_LIVE) {
         set_placeholder(preview, "Output preview",
                         snap->has_selection
@@ -1343,7 +1350,6 @@ static GtkWidget *build_zoom_popover(TdcUiPreview *preview)
     scale = gtk_scale_new(GTK_ORIENTATION_HORIZONTAL,
                           preview->zoom_adjustment);
     gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
-    gtk_widget_set_size_request(scale, 200, -1);
     tdc_ui_set_accessible_name(scale, "Output zoom");
 
     spin = gtk_spin_button_new(preview->zoom_adjustment, 0.01, 2);
@@ -1386,9 +1392,7 @@ static GtkWidget *build_hud(TdcUiPreview *preview)
 
     gtk_widget_add_css_class(hud, "td-preview-hud");
     gtk_widget_set_halign(hud, GTK_ALIGN_END);
-    gtk_widget_set_valign(hud, GTK_ALIGN_START);
-    gtk_widget_set_margin_top(hud, 8);
-    gtk_widget_set_margin_end(hud, 8);
+    gtk_widget_set_valign(hud, GTK_ALIGN_CENTER);
 
     gtk_widget_add_css_class(zoom, "td-zoom-value");
     gtk_menu_button_set_label(preview->zoom_button, "100%");
@@ -1431,7 +1435,13 @@ static GtkWidget *build_placeholder(TdcUiPreview *preview)
     gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
     gtk_widget_set_halign(actions, GTK_ALIGN_CENTER);
 
+    gtk_label_set_wrap(GTK_LABEL(title), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_justify(GTK_LABEL(title), GTK_JUSTIFY_CENTER);
+    gtk_label_set_max_width_chars(GTK_LABEL(title), 36);
+
     gtk_label_set_wrap(GTK_LABEL(description), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(description), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_justify(GTK_LABEL(description), GTK_JUSTIFY_CENTER);
     gtk_label_set_max_width_chars(GTK_LABEL(description), 44);
 
@@ -1517,6 +1527,9 @@ GtkWidget *tdc_ui_preview_widget_create(TdcUiApp *app)
 {
     TdcUiPreview *preview;
     GtkWidget *root;
+    GtkWidget *header;
+    GtkWidget *header_title;
+    GtkWidget *body;
     GtkWidget *canvas;
     GtkWidget *picture;
 
@@ -1529,11 +1542,17 @@ GtkWidget *tdc_ui_preview_widget_create(TdcUiApp *app)
     preview = g_new0(TdcUiPreview, 1);
     preview->app = app;
 
-    root = gtk_overlay_new();
+    root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    header_title = gtk_label_new("Output preview");
+    body = gtk_overlay_new();
     canvas = gtk_drawing_area_new();
     picture = gtk_picture_new();
 
     preview->root = root;
+    preview->header = header;
+    preview->header_title = GTK_LABEL(header_title);
+    preview->body = body;
     preview->canvas = GTK_DRAWING_AREA(canvas);
     preview->picture = GTK_PICTURE(picture);
 
@@ -1544,11 +1563,29 @@ GtkWidget *tdc_ui_preview_widget_create(TdcUiApp *app)
                            preview, preview_destroy);
 
     gtk_widget_add_css_class(root, "td-preview");
+    gtk_widget_add_css_class(header, "td-preview-header");
+    gtk_widget_add_css_class(header_title, "td-section-title");
+    gtk_widget_add_css_class(body, "td-preview-body");
     gtk_widget_add_css_class(canvas, "td-preview-canvas");
 
     gtk_widget_set_hexpand(root, TRUE);
     gtk_widget_set_vexpand(root, TRUE);
-    gtk_widget_set_size_request(root, 180, 140);
+
+    gtk_widget_set_hexpand(header, TRUE);
+    gtk_widget_set_vexpand(header, FALSE);
+    gtk_label_set_xalign(preview->header_title, 0.0f);
+    gtk_label_set_single_line_mode(preview->header_title, TRUE);
+    gtk_label_set_ellipsize(preview->header_title, PANGO_ELLIPSIZE_END);
+    gtk_widget_set_hexpand(header_title, TRUE);
+    gtk_widget_set_valign(header_title, GTK_ALIGN_CENTER);
+
+    preview->hud = build_hud(preview);
+    gtk_box_append(GTK_BOX(header), header_title);
+    gtk_box_append(GTK_BOX(header), preview->hud);
+
+    gtk_widget_set_hexpand(body, TRUE);
+    gtk_widget_set_vexpand(body, TRUE);
+    gtk_widget_set_size_request(body, 280, 180);
 
     gtk_widget_set_hexpand(canvas, TRUE);
     gtk_widget_set_vexpand(canvas, TRUE);
@@ -1575,16 +1612,20 @@ GtkWidget *tdc_ui_preview_widget_create(TdcUiApp *app)
     gtk_widget_set_hexpand(picture, TRUE);
     gtk_widget_set_vexpand(picture, TRUE);
 
-    gtk_overlay_set_child(GTK_OVERLAY(root), canvas);
-    gtk_overlay_add_overlay(GTK_OVERLAY(root), picture);
-    gtk_overlay_set_measure_overlay(GTK_OVERLAY(root), picture, FALSE);
-    gtk_overlay_set_clip_overlay(GTK_OVERLAY(root), picture, TRUE);
+    gtk_overlay_set_child(GTK_OVERLAY(body), canvas);
+    gtk_overlay_add_overlay(GTK_OVERLAY(body), picture);
+    gtk_overlay_set_measure_overlay(GTK_OVERLAY(body), picture, FALSE);
+    gtk_overlay_set_clip_overlay(GTK_OVERLAY(body), picture, TRUE);
 
     preview->placeholder = build_placeholder(preview);
-    preview->hud = build_hud(preview);
+    gtk_overlay_add_overlay(GTK_OVERLAY(body), preview->placeholder);
+    gtk_overlay_set_measure_overlay(GTK_OVERLAY(body),
+                                    preview->placeholder, FALSE);
+    gtk_overlay_set_clip_overlay(GTK_OVERLAY(body),
+                                 preview->placeholder, TRUE);
 
-    gtk_overlay_add_overlay(GTK_OVERLAY(root), preview->placeholder);
-    gtk_overlay_add_overlay(GTK_OVERLAY(root), preview->hud);
+    gtk_box_append(GTK_BOX(root), header);
+    gtk_box_append(GTK_BOX(root), body);
 
     install_gestures(preview);
 
@@ -1662,22 +1703,54 @@ void tdc_ui_preview_widget_sync(TdcUiApp *app,
     caption = g_strdup_printf("%.0f%%", zoom * 100.0);
     accessible = g_strdup_printf("Output zoom, %.2f times", zoom);
 
-    gtk_menu_button_set_label(preview->zoom_button, caption);
-    tdc_ui_set_accessible_name(GTK_WIDGET(preview->zoom_button),
-                               accessible);
-    gtk_widget_set_tooltip_text(GTK_WIDGET(preview->zoom_button),
-                                accessible);
+    if (strcmp(preview->last_zoom_label, caption) != 0) {
+        g_strlcpy(preview->last_zoom_label, caption,
+                  sizeof preview->last_zoom_label);
+        gtk_menu_button_set_label(preview->zoom_button, caption);
+        tdc_ui_set_accessible_name(GTK_WIDGET(preview->zoom_button),
+                                   accessible);
+        gtk_widget_set_tooltip_text(GTK_WIDGET(preview->zoom_button),
+                                    accessible);
+    }
 
     g_free(caption);
     g_free(accessible);
 
-    gtk_button_set_label(preview->hide, hidden ? "Show" : "Hide");
+    if (g_strcmp0(gtk_button_get_label(preview->hide),
+                  hidden ? "Show" : "Hide") != 0) {
+        gtk_button_set_label(preview->hide, hidden ? "Show" : "Hide");
+    }
 
     tdc_ui_set_accessible_name(GTK_WIDGET(preview->hide),
                                hidden ? "Show preview" : "Hide preview");
 
     gtk_widget_set_tooltip_text(GTK_WIDGET(preview->hide),
                                 hidden ? "Show preview" : "Hide preview");
+
+    /* Reclaim preview canvas area when hidden (DEF-10 / UI-G08). */
+    gtk_widget_set_visible(preview->body, !hidden);
+    gtk_widget_set_vexpand(preview->root, !hidden);
+    if (hidden) {
+        const char *hidden_title = snap->publication.session_live
+            ? "Preview hidden · Virtual outputs continue independently"
+            : "Preview hidden";
+        gtk_widget_add_css_class(preview->root, "td-preview-collapsed");
+        if (g_strcmp0(gtk_label_get_text(preview->header_title),
+                      hidden_title) != 0) {
+            gtk_label_set_text(preview->header_title, hidden_title);
+        }
+    } else {
+        gtk_widget_remove_css_class(preview->root, "td-preview-collapsed");
+        if (g_strcmp0(gtk_label_get_text(preview->header_title),
+                      "Output preview") != 0) {
+            gtk_label_set_text(preview->header_title, "Output preview");
+        }
+    }
+    tdc_ui_capture_set_preview_hidden(app, hidden);
+
+    gtk_widget_set_visible(GTK_WIDGET(preview->minus), !hidden);
+    gtk_widget_set_visible(GTK_WIDGET(preview->zoom_button), !hidden);
+    gtk_widget_set_visible(GTK_WIDGET(preview->plus), !hidden);
 
     gtk_widget_set_sensitive(GTK_WIDGET(preview->hide), enabled);
     gtk_widget_set_sensitive(GTK_WIDGET(preview->zoom_button), enabled);

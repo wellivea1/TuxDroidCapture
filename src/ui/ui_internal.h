@@ -70,6 +70,8 @@ struct TdcUiApp {
 
     GtkWidget *device_chooser;
     GtkWidget *video_source;
+    GtkWidget *video_source_camera;
+    GtkWidget *video_source_screen;
     GtkWidget *preview_widget;
     GtkWindow *receiver_dialog;
 
@@ -122,6 +124,10 @@ void tdc_ui_show_diagnostics(TdcUiApp *app, TdcDiagnosticStage stage);
 void tdc_ui_set_tone(GtkWidget *widget, TdcStatusTone tone);
 void tdc_ui_set_accessible_name(GtkWidget *widget, const char *name);
 void tdc_ui_notice(TdcUiApp *app, const char *message, TdcStatusTone tone);
+void tdc_ui_set_compact_layout(TdcUiApp *app, bool compact);
+GtkWidget *tdc_ui_width_clamp_new(GtkWidget *child, int max_width);
+void tdc_ui_dropdown_set_ellipsized(GtkDropDown *drop, int max_chars);
+void tdc_ui_capture_set_preview_hidden(TdcUiApp *app, bool hidden);
 
 const char *tdc_ui_adb_label(TdcAdbStatus status);
 const char *tdc_ui_capture_label(TdcCaptureStatus status);

@@ -29,6 +29,7 @@ struct DeviceChooser {
     TdcUiApp *app;
     GtkWidget *button;
     GtkPopover *popover;
+    GtkScrolledWindow *scroll;
     GtkLabel *title;
     GtkLabel *route;
     GtkWidget *connected;
@@ -227,6 +228,25 @@ static void chooser_manage_clicked(GtkButton *button, gpointer data)
     tdc_ui_show_page(chooser->app, TDC_UI_PAGE_DEVICES);
 }
 
+static void chooser_mapped(GtkWidget *widget, gpointer data)
+{
+    DeviceChooser *chooser = data;
+    int win_h = 720;
+    int cap;
+
+    (void)widget;
+
+    if (chooser->app != NULL && chooser->app->window != NULL) {
+        int h = gtk_widget_get_height(GTK_WIDGET(chooser->app->window));
+        if (h > 200) {
+            win_h = h;
+        }
+    }
+
+    cap = CLAMP((int)((double)win_h * 0.65) - 76, 180, 420);
+    gtk_scrolled_window_set_max_content_height(chooser->scroll, cap);
+}
+
 static void chooser_closed(GtkPopover *popover, gpointer data)
 {
     DeviceChooser *chooser = data;
@@ -258,13 +278,17 @@ static void chooser_build_row(DeviceChooser *chooser, ChooserRow *row)
     gtk_widget_add_css_class(row->button, "flat");
     gtk_widget_add_css_class(row->button, "td-device-row");
     gtk_widget_add_css_class(transport, "td-badge");
-    gtk_widget_add_css_class(state, "td-status");
+    gtk_widget_add_css_class(state, "td-status-value");
     gtk_widget_set_hexpand(name, TRUE);
+    gtk_label_set_single_line_mode(row->name, TRUE);
     gtk_label_set_ellipsize(row->name, PANGO_ELLIPSIZE_END);
-    gtk_label_set_max_width_chars(row->name, 28);
+    gtk_label_set_max_width_chars(row->name, 26);
+    gtk_label_set_single_line_mode(row->transport, TRUE);
+    gtk_label_set_ellipsize(row->transport, PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(row->transport, 14);
+    gtk_label_set_single_line_mode(row->state, TRUE);
     gtk_widget_set_size_request(selected, 16, -1);
-    gtk_widget_set_size_request(transport, 66, -1);
-    gtk_widget_set_size_request(state, 104, -1);
+    gtk_widget_set_size_request(state, 96, -1);
 
     gtk_box_append(GTK_BOX(box), selected);
     gtk_box_append(GTK_BOX(box), name);
@@ -383,6 +407,7 @@ static void chooser_sync_connected(DeviceChooser *chooser,
         tdc_ui_set_accessible_name(chooser->button, title);
     }
 
+    gtk_widget_set_visible(chooser->connected, snap->devices.count != 0);
     gtk_widget_set_visible(chooser->empty, snap->devices.count == 0);
     gtk_widget_set_sensitive(chooser->button, pres->can_select_device);
     gtk_widget_set_tooltip_text(
@@ -397,6 +422,7 @@ GtkWidget *tdc_ui_device_chooser_create(TdcUiApp *app)
     DeviceChooser *chooser = g_new0(DeviceChooser, 1);
     GtkWidget *button = gtk_menu_button_new();
     GtkWidget *closed = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *closed_spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     GtkWidget *popover = gtk_popover_new();
     GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     GtkWidget *scroll = gtk_scrolled_window_new();
@@ -407,6 +433,7 @@ GtkWidget *tdc_ui_device_chooser_create(TdcUiApp *app)
     chooser->app = app;
     chooser->button = button;
     chooser->popover = GTK_POPOVER(popover);
+    chooser->scroll = GTK_SCROLLED_WINDOW(scroll);
     chooser->title = GTK_LABEL(chooser_label("No device selected"));
     chooser->route = GTK_LABEL(chooser_label(""));
     chooser->connected = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
@@ -416,42 +443,44 @@ GtkWidget *tdc_ui_device_chooser_create(TdcUiApp *app)
     g_object_set_data_full(G_OBJECT(button), "td-device-chooser",
                            chooser, g_free);
 
-    gtk_menu_button_set_has_frame(GTK_MENU_BUTTON(button), FALSE);
+    gtk_menu_button_set_has_frame(GTK_MENU_BUTTON(button), TRUE);
     gtk_menu_button_set_always_show_arrow(GTK_MENU_BUTTON(button), TRUE);
-    gtk_widget_add_css_class(button, "flat");
     gtk_widget_add_css_class(button, "td-device-chooser");
     gtk_widget_set_hexpand(button, TRUE);
-    gtk_widget_set_hexpand(GTK_WIDGET(chooser->title), TRUE);
+    gtk_widget_set_hexpand(closed, TRUE);
+    gtk_widget_set_hexpand(GTK_WIDGET(chooser->title), FALSE);
+    gtk_label_set_single_line_mode(chooser->title, TRUE);
     gtk_label_set_ellipsize(chooser->title, PANGO_ELLIPSIZE_END);
-    gtk_label_set_max_width_chars(chooser->title, 32);
-    gtk_widget_add_css_class(GTK_WIDGET(chooser->route), "dim-label");
+    gtk_label_set_max_width_chars(chooser->title, 28);
+    gtk_widget_set_hexpand(GTK_WIDGET(chooser->route), FALSE);
+    gtk_label_set_single_line_mode(chooser->route, TRUE);
+    gtk_label_set_ellipsize(chooser->route, PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(chooser->route, 28);
+    gtk_widget_add_css_class(GTK_WIDGET(chooser->route), "td-secondary");
     gtk_widget_set_visible(GTK_WIDGET(chooser->route), FALSE);
+    gtk_widget_set_hexpand(closed_spacer, TRUE);
     gtk_box_append(GTK_BOX(closed), GTK_WIDGET(chooser->title));
     gtk_box_append(GTK_BOX(closed), GTK_WIDGET(chooser->route));
+    gtk_box_append(GTK_BOX(closed), closed_spacer);
     gtk_menu_button_set_child(GTK_MENU_BUTTON(button), closed);
     tdc_ui_set_accessible_name(button, "No device selected");
 
     gtk_widget_add_css_class(popover, "td-device-popover");
-    gtk_widget_set_margin_start(content, 8);
-    gtk_widget_set_margin_end(content, 8);
-    gtk_widget_set_margin_top(content, 8);
-    gtk_widget_set_margin_bottom(content, 8);
 
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
                                    GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(scroll),
-                                               460);
+    gtk_widget_set_size_request(scroll, 420, -1);
     gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),
-                                               480);
+                                               400);
     gtk_scrolled_window_set_propagate_natural_height(
         GTK_SCROLLED_WINDOW(scroll), TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), sections);
 
-    gtk_widget_add_css_class(heading, "heading");
     gtk_widget_add_css_class(heading, "td-section-title");
-    gtk_widget_add_css_class(chooser->empty, "dim-label");
+    gtk_widget_add_css_class(chooser->empty, "td-hint");
     gtk_label_set_wrap(GTK_LABEL(chooser->help), TRUE);
-    gtk_label_set_max_width_chars(GTK_LABEL(chooser->help), 52);
+    gtk_label_set_wrap_mode(GTK_LABEL(chooser->help), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_max_width_chars(GTK_LABEL(chooser->help), 50);
     gtk_widget_set_visible(chooser->help, FALSE);
     tdc_ui_set_tone(chooser->help, TDC_TONE_WARNING);
 
@@ -474,12 +503,15 @@ GtkWidget *tdc_ui_device_chooser_create(TdcUiApp *app)
 
     gtk_button_set_has_frame(GTK_BUTTON(manage), FALSE);
     gtk_widget_add_css_class(manage, "flat");
+    gtk_widget_add_css_class(manage, "td-device-action");
     gtk_box_append(GTK_BOX(content), manage);
     gtk_popover_set_child(chooser->popover, content);
     gtk_menu_button_set_popover(GTK_MENU_BUTTON(button), popover);
 
     g_signal_connect(manage, "clicked",
                      G_CALLBACK(chooser_manage_clicked), chooser);
+    g_signal_connect(popover, "map",
+                     G_CALLBACK(chooser_mapped), chooser);
     g_signal_connect(popover, "closed",
                      G_CALLBACK(chooser_closed), chooser);
 

@@ -207,7 +207,15 @@ if have_ffmpeg and pipewire_dep.found() and avahi_dep.found() and avahi_glib_dep
 endif
 
 if gtk4_dep.found() and have_ffmpeg and pipewire_dep.found() and avahi_dep.found() and avahi_glib_dep.found()
+  python3_prog = find_program('python3', required: true)
+  embedded_style_h = custom_target('tdc_embedded_style.h',
+    input: 'data/style.css',
+    output: 'tdc_embedded_style.h',
+    command: [python3_prog, files('scripts/embed_css.py'), '@INPUT@', '@OUTPUT@'],
+  )
+
   tdc_ui_lib = static_library('tdc_ui',
+    embedded_style_h,
     'src/ui/theme.c',
     'src/ui/qr_gen.c',
     'src/ui/preview_widget.c',
@@ -302,6 +310,7 @@ if get_option('tests')
         link_with: [tdc_output_lib, tdc_receiver_lib, tdc_platform_lib, tdc_audio_ring_lib, tdc_render_lib, tdc_protocol_lib],
       ),
       timeout: 30,
+      is_parallel: false,
     )
   endif
 
@@ -325,9 +334,9 @@ if get_option('tests')
     )
     if glslc_prog.found()
       test('session-full-e2e', session_e2e_exe,
-        args: [meson.current_build_dir()], depends: shader_spvs, timeout: 30)
+        args: [meson.current_build_dir()], depends: shader_spvs, timeout: 30, is_parallel: false)
     else
-      test('session-full-e2e', session_e2e_exe, timeout: 30)
+      test('session-full-e2e', session_e2e_exe, timeout: 30, is_parallel: false)
     endif
   endif
 
@@ -344,6 +353,7 @@ if get_option('tests')
         ] + (vulkan_dep.found() ? [tdc_vk_lib] : []),
       ),
       timeout: 30,
+      is_parallel: false,
     )
   endif
 
@@ -375,6 +385,17 @@ if get_option('tests')
       link_with: [tdc_platform_lib]),
       workdir: meson.current_source_dir(),
     )
+
+    if have_ffmpeg and pipewire_dep.found() and avahi_dep.found() and avahi_glib_dep.found()
+      test('ui-layout-geometry', executable('test_ui_layout',
+        'tests/test_ui_layout.c', 'tests/fake_backend.c',
+        include_directories: [inc, include_directories('src/ui'), include_directories('tests')],
+        dependencies: [gtk4_dep, glib_dep, gio_dep, cairo_dep, pipewire_dep, m_dep, threads_dep],
+        link_with: [tdc_ui_lib, tdc_output_lib, tdc_render_lib, tdc_core_lib, tdc_platform_lib, tdc_audio_ring_lib, tdc_protocol_lib]),
+        workdir: meson.current_source_dir(),
+        timeout: 30,
+      )
+    endif
   endif
 endif
 

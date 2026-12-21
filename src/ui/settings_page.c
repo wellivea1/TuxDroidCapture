@@ -19,6 +19,8 @@ struct SettingsPage {
     TdcUiApp *app;
     GtkWidget *root;
     GtkWidget *controls[TDC_SETTING_COUNT];
+    GtkSizeGroup *caption_group;
+    GtkSizeGroup *timing_group;
 
     GtkLabel *node_status[2];
     GtkWidget *retry[2];
@@ -125,6 +127,17 @@ static GtkWidget *settings_label(const char *text)
     GtkWidget *label = gtk_label_new(text);
 
     gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_valign(label, GTK_ALIGN_CENTER);
+    return label;
+}
+
+static GtkWidget *settings_wrap_label(const char *text)
+{
+    GtkWidget *label = gtk_label_new(text);
+
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
     gtk_label_set_wrap(GTK_LABEL(label), TRUE);
     gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
     gtk_widget_set_valign(label, GTK_ALIGN_CENTER);
@@ -133,40 +146,41 @@ static GtkWidget *settings_label(const char *text)
 
 static GtkWidget *settings_note(GtkWidget *parent, const char *text)
 {
-    GtkWidget *label = settings_label(text);
+    GtkWidget *label = settings_wrap_label(text);
 
-    gtk_widget_add_css_class(label, "td-muted");
-    gtk_widget_add_css_class(label, "dim-label");
+    gtk_widget_add_css_class(label, "td-hint");
     gtk_box_append(GTK_BOX(parent), label);
     return label;
 }
 
 static GtkWidget *settings_section(GtkWidget *parent, const char *title)
 {
-    GtkWidget *section = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *section = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     GtkWidget *heading = settings_label(title);
-    GtkWidget *separator = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
 
     gtk_widget_add_css_class(section, "td-section");
     gtk_widget_add_css_class(heading, "td-section-title");
-    gtk_widget_add_css_class(heading, "title-3");
 
     gtk_box_append(GTK_BOX(section), heading);
-    gtk_box_append(GTK_BOX(section), separator);
     gtk_box_append(GTK_BOX(parent), section);
 
     return section;
 }
 
-static GtkWidget *settings_row(GtkWidget *parent, const char *caption)
+static GtkWidget *settings_row(SettingsPage *page,
+                               GtkWidget *parent,
+                               const char *caption)
 {
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
 
-    gtk_widget_add_css_class(row, "td-row");
+    gtk_widget_add_css_class(row, "td-field-row");
     if (caption != NULL) {
         GtkWidget *label = settings_label(caption);
 
-        gtk_label_set_width_chars(GTK_LABEL(label), 23);
+        gtk_widget_set_size_request(label, 168, -1);
+        if (page != NULL && page->caption_group != NULL) {
+            gtk_size_group_add_widget(page->caption_group, label);
+        }
         gtk_box_append(GTK_BOX(row), label);
     }
 
@@ -182,24 +196,31 @@ static GtkWidget *settings_spacer(void)
     return spacer;
 }
 
-static void settings_timing(GtkWidget *row, TdcSetting setting)
+static void settings_timing(SettingsPage *page,
+                            GtkWidget *row,
+                            TdcSetting setting)
 {
     const char *text = tdc_setting_timing(setting) == TDC_TIMING_LIVE
         ? "Live" : "Next start";
     GtkWidget *label = gtk_label_new(text);
 
-    gtk_widget_add_css_class(label, "td-muted");
-    gtk_widget_add_css_class(label, "dim-label");
-    gtk_label_set_width_chars(GTK_LABEL(label), 10);
+    gtk_widget_add_css_class(label, "td-timing");
+    gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
     gtk_label_set_xalign(GTK_LABEL(label), 1.0f);
+    if (page != NULL && page->timing_group != NULL) {
+        gtk_size_group_add_widget(page->timing_group, label);
+    }
     gtk_box_append(GTK_BOX(row), label);
 }
 
 static GtkWidget *settings_dropdown(const char *const *choices)
 {
     GtkStringList *model = gtk_string_list_new(choices);
+    GtkWidget *drop = gtk_drop_down_new(G_LIST_MODEL(model), NULL);
 
-    return gtk_drop_down_new(G_LIST_MODEL(model), NULL);
+    tdc_ui_dropdown_set_ellipsized(GTK_DROP_DOWN(drop), 28);
+    gtk_widget_set_size_request(drop, 230, -1);
+    return drop;
 }
 
 static char *settings_format_text(TdcPreferredOutputFormat format)
@@ -240,6 +261,18 @@ static void settings_update_buttons(SettingsPage *page)
                              && !page->saving
                              && !page->device_pending
                              && !page->shutting_down);
+    if (page->probe_button != NULL) {
+        gtk_widget_set_sensitive(page->probe_button,
+                                 !page->probing && !page->shutting_down);
+    }
+    if (page->copy_command != NULL) {
+        gtk_widget_set_sensitive(page->copy_command,
+                                 !page->shutting_down
+                                 && !page->probing
+                                 && page->inventory_valid
+                                 && !page->inventory.module_loaded
+                                 && page->inventory.suggested_modprobe[0] != '\0');
+    }
 }
 
 static void settings_control_changed(GObject *object,
@@ -345,12 +378,14 @@ static void settings_add_dropdown(SettingsPage *page,
                                   TdcSetting setting,
                                   const char *const *choices)
 {
-    GtkWidget *row = settings_row(parent, caption);
+    GtkWidget *row = settings_row(page, parent, caption);
     GtkWidget *dropdown = settings_dropdown(choices);
 
-    gtk_widget_set_hexpand(dropdown, TRUE);
+    gtk_widget_set_hexpand(dropdown, FALSE);
+    gtk_widget_set_halign(dropdown, GTK_ALIGN_START);
     gtk_box_append(GTK_BOX(row), dropdown);
-    settings_timing(row, setting);
+    gtk_box_append(GTK_BOX(row), settings_spacer());
+    settings_timing(page, row, setting);
     settings_bind_control(page, dropdown, setting,
                           "notify::selected", caption);
 }
@@ -360,12 +395,12 @@ static void settings_add_check(SettingsPage *page,
                                const char *caption,
                                TdcSetting setting)
 {
-    GtkWidget *row = settings_row(parent, NULL);
+    GtkWidget *row = settings_row(page, parent, NULL);
     GtkWidget *check = gtk_check_button_new_with_label(caption);
 
     gtk_widget_set_hexpand(check, TRUE);
     gtk_box_append(GTK_BOX(row), check);
-    settings_timing(row, setting);
+    settings_timing(page, row, setting);
     settings_bind_control(page, check, setting,
                           "notify::active", caption);
 }
@@ -392,19 +427,25 @@ static void settings_add_node(SettingsPage *page,
                               const char *name,
                               const char *node_name)
 {
-    GtkWidget *row = settings_row(parent, NULL);
+    GtkWidget *row = settings_row(page, parent, NULL);
     GtkWidget *description = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     GtkWidget *title = settings_label(name);
     GtkWidget *identifier = settings_label(node_name);
-    GtkWidget *status = settings_label("Unknown");
+    GtkWidget *status = settings_wrap_label("Unknown");
     GtkWidget *retry = gtk_button_new_with_label("Retry output");
     char *accessible = g_strdup_printf("Retry %s output", name);
 
-    gtk_widget_add_css_class(title, "heading");
-    gtk_widget_add_css_class(identifier, "dim-label");
-    gtk_widget_add_css_class(status, "td-status");
+    gtk_widget_add_css_class(title, "td-section-title");
+    gtk_widget_add_css_class(identifier, "td-secondary");
+    gtk_widget_add_css_class(status, "td-status-value");
     gtk_label_set_selectable(GTK_LABEL(identifier), TRUE);
     gtk_label_set_selectable(GTK_LABEL(status), TRUE);
+    /* Prevent Tab/page-switch auto-focus from blue-highlighting static labels */
+    gtk_widget_set_focusable(identifier, FALSE);
+    gtk_widget_set_focusable(status, FALSE);
+    gtk_label_set_xalign(GTK_LABEL(status), 1.0f);
+    gtk_label_set_width_chars(GTK_LABEL(status), 22);
+    gtk_label_set_max_width_chars(GTK_LABEL(status), 44);
 
     gtk_widget_set_hexpand(description, TRUE);
     gtk_widget_set_valign(retry, GTK_ALIGN_CENTER);
@@ -766,12 +807,12 @@ static void settings_build_outputs(SettingsPage *page, GtkWidget *parent)
     gtk_box_append(GTK_BOX(section),
                    gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
 
-    row = settings_row(section, "Enable v4l2loopback");
+    row = settings_row(page, section, "Enable v4l2loopback");
     toggle = gtk_switch_new();
     gtk_widget_set_valign(toggle, GTK_ALIGN_CENTER);
     gtk_box_append(GTK_BOX(row), toggle);
     gtk_box_append(GTK_BOX(row), settings_spacer());
-    settings_timing(row, TDC_SETTING_V4L2_ENABLED);
+    settings_timing(page, row, TDC_SETTING_V4L2_ENABLED);
     settings_bind_control(page, toggle, TDC_SETTING_V4L2_ENABLED,
                           "notify::active", "Enable v4l2loopback");
 
@@ -780,7 +821,7 @@ static void settings_build_outputs(SettingsPage *page, GtkWidget *parent)
                   "require a V4L2 webcam. PipeWire remains available "
                   "independently.");
 
-    row = settings_row(section, "Device path");
+    row = settings_row(page, section, "Device path");
     page->device_entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(page->device_entry),
                                    "/dev/video10");
@@ -791,32 +832,40 @@ static void settings_build_outputs(SettingsPage *page, GtkWidget *parent)
 
     page->device_set = gtk_button_new_with_label("Set device");
     gtk_box_append(GTK_BOX(row), page->device_set);
-    settings_timing(row, TDC_SETTING_V4L2_DEVICE);
+    settings_timing(page, row, TDC_SETTING_V4L2_DEVICE);
 
     page->device_note = GTK_LABEL(settings_note(section, ""));
     gtk_widget_set_visible(GTK_WIDGET(page->device_note), FALSE);
 
-    row = settings_row(section, "Current output");
+    row = settings_row(page, section, "Current output");
     label = settings_label("Unknown");
     page->loopback_runtime = GTK_LABEL(label);
-    gtk_box_append(GTK_BOX(row), label);
-
-    row = settings_row(section, "Loopback inventory");
-    label = settings_label("Checking…");
-    gtk_label_set_selectable(GTK_LABEL(label), TRUE);
     gtk_widget_set_hexpand(label, TRUE);
-    page->loopback_status = GTK_LABEL(label);
     gtk_box_append(GTK_BOX(row), label);
 
-    row = settings_row(section, NULL);
-    page->copy_command = gtk_button_new_with_label("Copy modprobe command");
-    page->probe_button = gtk_button_new_with_label("Check again");
-    gtk_box_append(GTK_BOX(row), page->copy_command);
-    gtk_box_append(GTK_BOX(row), page->probe_button);
+    {
+        GtkWidget *inv_expander = gtk_expander_new("Loopback inventory");
+        GtkWidget *inv_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
 
-    settings_note(section,
-                  "The setup command is copied only. TuxDroid never "
-                  "runs it or unloads a kernel module.");
+        gtk_widget_set_margin_top(inv_box, 6);
+        label = settings_wrap_label("Checking…");
+        gtk_label_set_selectable(GTK_LABEL(label), TRUE);
+        gtk_widget_set_hexpand(label, TRUE);
+        page->loopback_status = GTK_LABEL(label);
+        gtk_box_append(GTK_BOX(inv_box), label);
+
+        row = settings_row(page, inv_box, NULL);
+        page->copy_command = gtk_button_new_with_label("Copy modprobe command");
+        page->probe_button = gtk_button_new_with_label("Check again");
+        gtk_box_append(GTK_BOX(row), page->copy_command);
+        gtk_box_append(GTK_BOX(row), page->probe_button);
+
+        settings_note(inv_box,
+                      "The setup command is copied only. TuxDroid never "
+                      "runs it or unloads a kernel module.");
+        gtk_expander_set_child(GTK_EXPANDER(inv_expander), inv_box);
+        gtk_box_append(GTK_BOX(section), inv_expander);
+    }
 
     g_signal_connect(page->device_entry, "changed",
                      G_CALLBACK(settings_device_changed), page);
@@ -833,7 +882,7 @@ static void settings_build_outputs(SettingsPage *page, GtkWidget *parent)
 static void settings_build_video(SettingsPage *page, GtkWidget *parent)
 {
     GtkWidget *section = settings_section(parent, "Video");
-    GtkWidget *row = settings_row(section, "Preferred output format");
+    GtkWidget *row = settings_row(page, section, "Preferred output format");
     GtkWidget *dropdown;
 
     page->format_model = gtk_string_list_new(NULL);
@@ -847,9 +896,13 @@ static void settings_build_video(SettingsPage *page, GtkWidget *parent)
 
     /* GtkDropDown takes ownership of the model reference. */
     dropdown = gtk_drop_down_new(G_LIST_MODEL(page->format_model), NULL);
-    gtk_widget_set_hexpand(dropdown, TRUE);
+    tdc_ui_dropdown_set_ellipsized(GTK_DROP_DOWN(dropdown), 28);
+    gtk_widget_set_size_request(dropdown, 230, -1);
+    gtk_widget_set_hexpand(dropdown, FALSE);
+    gtk_widget_set_halign(dropdown, GTK_ALIGN_START);
     gtk_box_append(GTK_BOX(row), dropdown);
-    settings_timing(row, TDC_SETTING_PREFERRED_OUTPUT_FORMAT);
+    gtk_box_append(GTK_BOX(row), settings_spacer());
+    settings_timing(page, row, TDC_SETTING_PREFERRED_OUTPUT_FORMAT);
     settings_bind_control(page, dropdown,
                           TDC_SETTING_PREFERRED_OUTPUT_FORMAT,
                           "notify::selected",
@@ -983,11 +1036,12 @@ static void settings_add_dependency(SettingsPage *page,
                                     const char *placeholder)
 {
     DependencyEditor *editor = &page->dependencies[index];
-    GtkWidget *row = settings_row(page->dependency_box, name);
+    GtkWidget *row = settings_row(page, page->dependency_box, name);
     GtkWidget *dropdown = settings_dropdown(dependency_modes);
     char *mode_name = g_strdup_printf("%s source", name);
     char *path_name = g_strdup_printf("%s executable path", name);
 
+    gtk_widget_set_size_request(dropdown, 110, -1);
     editor->page = page;
     editor->setting = setting;
     editor->mode = GTK_DROP_DOWN(dropdown);
@@ -1066,7 +1120,7 @@ static void settings_build_dependencies(SettingsPage *page,
     GtkWidget *section = settings_section(parent, "Dependencies");
     GtkWidget *row;
 
-    page->dependency_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    page->dependency_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_box_append(GTK_BOX(section), page->dependency_box);
 
     settings_add_dependency(page, 0u, TDC_SETTING_ADB_OVERRIDE,
@@ -1074,11 +1128,11 @@ static void settings_build_dependencies(SettingsPage *page,
     settings_add_dependency(page, 1u, TDC_SETTING_SCRCPY_OVERRIDE,
                             "scrcpy-tdc", "Managed capture client");
 
-    page->dependency_status = GTK_LABEL(settings_label(""));
+    page->dependency_status = GTK_LABEL(settings_wrap_label(""));
     gtk_box_append(GTK_BOX(section),
                    GTK_WIDGET(page->dependency_status));
 
-    row = settings_row(section, NULL);
+    row = settings_row(page, section, NULL);
     page->apply = gtk_button_new_with_label("Apply");
     page->discard = gtk_button_new_with_label("Discard");
 
@@ -1089,60 +1143,66 @@ static void settings_build_dependencies(SettingsPage *page,
                   "Apply validates both executable selections before "
                   "replacing the working configuration.");
 
-    gtk_box_append(GTK_BOX(section),
-                   gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-
-    row = settings_row(section, NULL);
-    page->save_status = GTK_LABEL(settings_label(""));
-    gtk_widget_set_hexpand(GTK_WIDGET(page->save_status), TRUE);
-    gtk_box_append(GTK_BOX(row), GTK_WIDGET(page->save_status));
-
-    page->save = gtk_button_new_with_label("Save settings");
-    gtk_widget_add_css_class(page->save, "suggested-action");
-    gtk_box_append(GTK_BOX(row), page->save);
-
     g_signal_connect(page->apply, "clicked",
                      G_CALLBACK(settings_apply_clicked), page);
     g_signal_connect(page->discard, "clicked",
                      G_CALLBACK(settings_discard_clicked), page);
-    g_signal_connect(page->save, "clicked",
-                     G_CALLBACK(settings_save_clicked), page);
+}
+
+static void settings_page_free(gpointer data)
+{
+    SettingsPage *page = data;
+
+    g_clear_object(&page->caption_group);
+    g_clear_object(&page->timing_group);
+    g_free(page);
 }
 
 GtkWidget *tdc_ui_settings_page_create(TdcUiApp *app)
 {
     SettingsPage *page;
     GtkWidget *root;
+    GtkWidget *scroll;
     GtkWidget *content;
+    GtkWidget *clamped;
+    GtkWidget *footer;
 
     g_return_val_if_fail(app != NULL, NULL);
 
     page = g_new0(SettingsPage, 1);
-    root = gtk_scrolled_window_new();
-    content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 24);
+    root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    scroll = gtk_scrolled_window_new();
+    content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
 
     page->app = app;
     page->root = root;
+    page->caption_group = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
+    page->timing_group = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
     page->updating = true;
 
     g_object_set_data_full(G_OBJECT(root), SETTINGS_DATA_KEY,
-                           page, g_free);
+                           page, settings_page_free);
 
-    gtk_widget_add_css_class(root, "td-page");
-    gtk_widget_add_css_class(content, "td-settings-page");
+    gtk_widget_add_css_class(root, "td-settings-page");
     gtk_widget_set_hexpand(root, TRUE);
     gtk_widget_set_vexpand(root, TRUE);
-    gtk_widget_set_margin_start(content, 20);
-    gtk_widget_set_margin_end(content, 20);
-    gtk_widget_set_margin_top(content, 18);
-    gtk_widget_set_margin_bottom(content, 24);
 
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(root),
-                                   GTK_POLICY_AUTOMATIC,
+    gtk_widget_add_css_class(scroll, "td-page");
+    gtk_widget_set_hexpand(scroll, TRUE);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                   GTK_POLICY_NEVER,
                                    GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(root), content);
+    gtk_scrolled_window_set_propagate_natural_width(
+        GTK_SCROLLED_WINDOW(scroll), FALSE);
+    gtk_scrolled_window_set_propagate_natural_height(
+        GTK_SCROLLED_WINDOW(scroll), FALSE);
 
-    page->protection = settings_label(
+    gtk_widget_set_valign(content, GTK_ALIGN_START);
+    gtk_widget_set_vexpand(content, FALSE);
+
+    page->protection = settings_wrap_label(
         "The configuration is write-protected. Changes cannot be saved "
         "until the configuration problem is resolved.");
     gtk_widget_add_css_class(page->protection, "td-banner");
@@ -1155,6 +1215,28 @@ GtkWidget *tdc_ui_settings_page_create(TdcUiApp *app)
     settings_build_appearance(page, content);
     settings_build_session(page, content);
     settings_build_dependencies(page, content);
+
+    clamped = tdc_ui_width_clamp_new(content, 860);
+    gtk_widget_set_valign(clamped, GTK_ALIGN_START);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), clamped);
+
+    /* Persistent Save footer outside scroller */
+    gtk_widget_add_css_class(footer, "td-page-footer");
+    gtk_widget_set_hexpand(footer, TRUE);
+    gtk_widget_set_vexpand(footer, FALSE);
+    page->save_status = GTK_LABEL(settings_label(""));
+    gtk_widget_set_hexpand(GTK_WIDGET(page->save_status), TRUE);
+    gtk_box_append(GTK_BOX(footer), GTK_WIDGET(page->save_status));
+
+    page->save = gtk_button_new_with_label("Save settings");
+    gtk_widget_add_css_class(page->save, "suggested-action");
+    gtk_widget_set_valign(page->save, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(footer), page->save);
+    g_signal_connect(page->save, "clicked",
+                     G_CALLBACK(settings_save_clicked), page);
+
+    gtk_box_append(GTK_BOX(root), scroll);
+    gtk_box_append(GTK_BOX(root), footer);
 
     page->updating = false;
     settings_update_buttons(page);

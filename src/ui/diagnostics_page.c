@@ -38,8 +38,13 @@ typedef struct DiagnosticsPage {
     GtkWidget *root;
 
     GtkLabel *paths[DIAG_PATH_COUNT];
-    GtkLabel *summary;
+    GtkLabel *summary_source;
+    GtkLabel *summary_output;
+    GtkLabel *summary_delay;
     GtkLabel *trace_status;
+    GtkPaned *paned;
+    guint split_source;
+    bool split_initialized;
 
     GtkListBox *table;
     GtkScrolledWindow *table_scroll;
@@ -273,7 +278,6 @@ static GtkWidget *diagnostics_heading(const char *text)
     GtkWidget *label = diagnostics_label(text);
 
     gtk_widget_add_css_class(label, "td-section-title");
-    gtk_widget_add_css_class(label, "heading");
     gtk_widget_set_hexpand(label, TRUE);
     return label;
 }
@@ -354,17 +358,25 @@ static void diagnostics_sync_paths(DiagnosticsPage *page,
     char *source_fps = diagnostics_double(values->video.source_fps);
     char *output_fps = diagnostics_double(values->video.output_fps);
     char *delay = diagnostics_u64(values->video.target_playout_delay_us);
-    char *summary = g_strdup_printf(
-        "Source %s · FPS %s     Output %s · FPS %s     "
-        "Target playout delay (µs) %s",
-        source, source_fps, output, output_fps, delay);
+    char *src_text = g_strdup_printf("Source: %s · %s fps", source, source_fps);
+    char *out_text = g_strdup_printf("Output: %s · %s fps", output, output_fps);
+    char *del_text = g_strdup_printf("Playout delay: %s µs", delay);
 
     for (unsigned i = 0; i < DIAG_PATH_COUNT; ++i) {
         diagnostics_set_label(page->paths[i], names[i]);
+        gtk_widget_set_tooltip_text(GTK_WIDGET(page->paths[i]), names[i]);
     }
 
-    diagnostics_set_label(page->summary, summary);
-    g_free(summary);
+    diagnostics_set_label(page->summary_source, src_text);
+    gtk_widget_set_tooltip_text(GTK_WIDGET(page->summary_source), src_text);
+    diagnostics_set_label(page->summary_output, out_text);
+    gtk_widget_set_tooltip_text(GTK_WIDGET(page->summary_output), out_text);
+    diagnostics_set_label(page->summary_delay, del_text);
+    gtk_widget_set_tooltip_text(GTK_WIDGET(page->summary_delay), del_text);
+
+    g_free(del_text);
+    g_free(out_text);
+    g_free(src_text);
     g_free(delay);
     g_free(output_fps);
     g_free(source_fps);
@@ -1063,7 +1075,8 @@ static GtkWidget *diagnostics_build_toolbar(DiagnosticsPage *page)
     GtkWidget *save =
         gtk_button_new_with_label("Save redacted diagnostics…");
 
-    gtk_widget_add_css_class(row, "td-action-band");
+    gtk_widget_add_css_class(row, "td-diagnostics-actions");
+    gtk_widget_set_vexpand(row, FALSE);
 
     page->trace = GTK_TOGGLE_BUTTON(trace);
     page->copy = copy;
@@ -1071,8 +1084,9 @@ static GtkWidget *diagnostics_build_toolbar(DiagnosticsPage *page)
     page->trace_status = GTK_LABEL(diagnostics_label(""));
 
     gtk_widget_set_hexpand(GTK_WIDGET(page->trace_status), TRUE);
+    gtk_label_set_single_line_mode(page->trace_status, TRUE);
     gtk_label_set_ellipsize(page->trace_status, PANGO_ELLIPSIZE_END);
-    gtk_widget_add_css_class(GTK_WIDGET(page->trace_status), "dim-label");
+    gtk_widget_add_css_class(GTK_WIDGET(page->trace_status), "td-secondary");
 
     gtk_box_append(GTK_BOX(row), trace);
     gtk_box_append(GTK_BOX(row), GTK_WIDGET(page->trace_status));
@@ -1089,30 +1103,43 @@ static GtkWidget *diagnostics_build_toolbar(DiagnosticsPage *page)
     return row;
 }
 
+static GtkWidget *diagnostics_summary_label(void)
+{
+    GtkWidget *label = diagnostics_label("");
+
+    gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_label_set_selectable(GTK_LABEL(label), TRUE);
+    gtk_widget_add_css_class(label, "td-secondary");
+    gtk_widget_set_hexpand(label, TRUE);
+    return label;
+}
+
 static GtkWidget *diagnostics_build_paths(DiagnosticsPage *page)
 {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     GtkWidget *grid = gtk_grid_new();
-    GtkWidget *summary = diagnostics_label("");
+    GtkWidget *summary_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
 
-    gtk_widget_add_css_class(box, "td-band");
+    gtk_widget_add_css_class(box, "td-section");
     gtk_widget_add_css_class(box, "td-pipeline-summary");
-    gtk_grid_set_column_spacing(GTK_GRID(grid), 20);
-    gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
+    gtk_widget_set_vexpand(box, FALSE);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 16);
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
     gtk_grid_set_column_homogeneous(GTK_GRID(grid), TRUE);
 
     for (unsigned i = 0; i < DIAG_PATH_COUNT; ++i) {
-        GtkWidget *field = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GtkWidget *field = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         GtkWidget *name = diagnostics_label(path_names[i]);
         GtkWidget *value = diagnostics_label("Unknown");
 
-        gtk_widget_add_css_class(name, "dim-label");
-        gtk_widget_add_css_class(name, "td-muted");
-        gtk_widget_set_hexpand(value, TRUE);
-        gtk_label_set_wrap(GTK_LABEL(value), TRUE);
-        gtk_label_set_wrap_mode(GTK_LABEL(value), PANGO_WRAP_WORD_CHAR);
+        gtk_widget_add_css_class(name, "td-secondary");
+        gtk_label_set_single_line_mode(GTK_LABEL(name), TRUE);
+        gtk_label_set_single_line_mode(GTK_LABEL(value), TRUE);
+        gtk_label_set_ellipsize(GTK_LABEL(value), PANGO_ELLIPSIZE_END);
         gtk_label_set_selectable(GTK_LABEL(value), TRUE);
         gtk_label_set_xalign(GTK_LABEL(value), 1.0f);
+        gtk_widget_set_hexpand(value, TRUE);
 
         page->paths[i] = GTK_LABEL(value);
 
@@ -1122,20 +1149,27 @@ static GtkWidget *diagnostics_build_paths(DiagnosticsPage *page)
                         (int)(i % 3u), (int)(i / 3u), 1, 1);
     }
 
-    page->summary = GTK_LABEL(summary);
-    gtk_label_set_wrap(page->summary, TRUE);
-    gtk_label_set_selectable(page->summary, TRUE);
-    gtk_widget_add_css_class(summary, "dim-label");
+    page->summary_source = GTK_LABEL(diagnostics_summary_label());
+    page->summary_output = GTK_LABEL(diagnostics_summary_label());
+    page->summary_delay = GTK_LABEL(diagnostics_summary_label());
+    gtk_box_append(GTK_BOX(summary_row), GTK_WIDGET(page->summary_source));
+    gtk_box_append(GTK_BOX(summary_row), GTK_WIDGET(page->summary_output));
+    gtk_box_append(GTK_BOX(summary_row), GTK_WIDGET(page->summary_delay));
 
     gtk_box_append(GTK_BOX(box), grid);
-    gtk_box_append(GTK_BOX(box), summary);
+    gtk_box_append(GTK_BOX(box),
+                   gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+    gtk_box_append(GTK_BOX(box), summary_row);
 
     return box;
 }
 
 static GtkWidget *diagnostics_build_table(DiagnosticsPage *page)
 {
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    GtkWidget *table_wrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    GtkWidget *header_scroll = gtk_scrolled_window_new();
+    GtkWidget *header_line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *scroll = gtk_scrolled_window_new();
     GtkWidget *table = gtk_list_box_new();
     GtkSizeGroup *groups[DIAG_COLUMN_COUNT];
@@ -1146,6 +1180,16 @@ static GtkWidget *diagnostics_build_table(DiagnosticsPage *page)
     gtk_box_append(GTK_BOX(box),
                    diagnostics_heading("Observed capture stages"));
 
+    gtk_widget_add_css_class(header_scroll, "td-table-header");
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(header_scroll),
+                                   GTK_POLICY_EXTERNAL,
+                                   GTK_POLICY_NEVER);
+    gtk_scrolled_window_set_propagate_natural_width(
+        GTK_SCROLLED_WINDOW(header_scroll), FALSE);
+    gtk_scrolled_window_set_propagate_natural_height(
+        GTK_SCROLLED_WINDOW(header_scroll), TRUE);
+    gtk_widget_set_hexpand(header_scroll, TRUE);
+    gtk_widget_set_vexpand(header_scroll, FALSE);
     gtk_widget_add_css_class(table, "td-stage-table");
     gtk_list_box_set_selection_mode(page->table, GTK_SELECTION_SINGLE);
     gtk_list_box_set_show_separators(page->table, TRUE);
@@ -1154,51 +1198,48 @@ static GtkWidget *diagnostics_build_table(DiagnosticsPage *page)
         groups[column] = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
     }
 
-    for (unsigned index = 0; index <= TDC_STAGE_COUNT; ++index) {
-        bool header = index == 0u;
-        unsigned stage = header ? 0u : index - 1u;
-        GtkWidget *row = gtk_list_box_row_new();
-        GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+    /* Pinned sticky header synchronized with rows via GtkSizeGroup + shared hadjustment */
+    for (unsigned column = 0; column < DIAG_COLUMN_COUNT; ++column) {
+        GtkWidget *label = diagnostics_label(column_names[column]);
 
-        gtk_widget_set_margin_start(line, 8);
-        gtk_widget_set_margin_end(line, 8);
-        gtk_widget_set_margin_top(line, 5);
-        gtk_widget_set_margin_bottom(line, 5);
+        gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
+        if (column == DIAG_COLUMN_STAGE) {
+            gtk_label_set_width_chars(GTK_LABEL(label), 18);
+            gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+        } else {
+            gtk_label_set_xalign(GTK_LABEL(label), 1.0f);
+            gtk_widget_set_hexpand(label, TRUE);
+        }
+        gtk_size_group_add_widget(groups[column], label);
+        gtk_box_append(GTK_BOX(header_line), label);
+    }
+
+    for (unsigned stage = 0; stage < TDC_STAGE_COUNT; ++stage) {
+        GtkWidget *row = gtk_list_box_row_new();
+        GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 
         gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
-        gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), !header);
-
-        if (header) {
-            gtk_widget_add_css_class(row, "heading");
-            gtk_widget_add_css_class(row, "td-table-header");
-            gtk_widget_set_focusable(row, FALSE);
-        } else {
-            page->rows[stage] = GTK_LIST_BOX_ROW(row);
-        }
+        gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), TRUE);
+        page->rows[stage] = GTK_LIST_BOX_ROW(row);
 
         for (unsigned column = 0; column < DIAG_COLUMN_COUNT; ++column) {
-            const char *text = header
-                ? column_names[column]
-                : column == DIAG_COLUMN_STAGE
+            const char *text = column == DIAG_COLUMN_STAGE
                 ? stage_names[stage] : "Unknown";
             GtkWidget *label = diagnostics_label(text);
 
+            gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
             if (column == DIAG_COLUMN_STAGE) {
-                gtk_label_set_width_chars(GTK_LABEL(label), 21);
+                gtk_label_set_width_chars(GTK_LABEL(label), 18);
+                gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
             } else {
                 gtk_label_set_xalign(GTK_LABEL(label), 1.0f);
                 gtk_widget_set_hexpand(label, TRUE);
-                if (!header) {
-                    gtk_widget_add_css_class(label, "monospace");
-                }
+                gtk_widget_add_css_class(label, "td-numeric");
             }
 
             gtk_size_group_add_widget(groups[column], label);
             gtk_box_append(GTK_BOX(line), label);
-
-            if (!header) {
-                page->cells[stage][column] = GTK_LABEL(label);
-            }
+            page->cells[stage][column] = GTK_LABEL(label);
         }
 
         gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), line);
@@ -1212,11 +1253,21 @@ static GtkWidget *diagnostics_build_table(DiagnosticsPage *page)
     gtk_scrolled_window_set_policy(page->table_scroll,
                                    GTK_POLICY_AUTOMATIC,
                                    GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_min_content_height(page->table_scroll, 125);
+    gtk_scrolled_window_set_min_content_height(page->table_scroll, 64);
     gtk_scrolled_window_set_child(page->table_scroll, table);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(header_scroll),
+                                  header_line);
+    gtk_scrolled_window_set_hadjustment(
+        GTK_SCROLLED_WINDOW(header_scroll),
+        gtk_scrolled_window_get_hadjustment(page->table_scroll));
     gtk_widget_set_vexpand(scroll, TRUE);
     gtk_widget_set_hexpand(scroll, TRUE);
-    gtk_box_append(GTK_BOX(box), scroll);
+    gtk_widget_set_vexpand(table_wrap, TRUE);
+    gtk_widget_set_hexpand(table_wrap, TRUE);
+
+    gtk_box_append(GTK_BOX(table_wrap), header_scroll);
+    gtk_box_append(GTK_BOX(table_wrap), scroll);
+    gtk_box_append(GTK_BOX(box), table_wrap);
 
     g_signal_connect(table, "map",
                      G_CALLBACK(diagnostics_table_mapped), page);
@@ -1226,7 +1277,7 @@ static GtkWidget *diagnostics_build_table(DiagnosticsPage *page)
 
 static GtkWidget *diagnostics_build_log(DiagnosticsPage *page)
 {
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     GtkWidget *scroll = gtk_scrolled_window_new();
     GtkWidget *view = gtk_text_view_new();
@@ -1241,9 +1292,9 @@ static GtkWidget *diagnostics_build_log(DiagnosticsPage *page)
     page->clear = clear;
     page->log_status = GTK_LABEL(status);
 
-    gtk_widget_add_css_class(status, "dim-label");
-    gtk_widget_add_css_class(view, "td-log");
-    gtk_widget_set_margin_top(box, 8);
+    gtk_widget_add_css_class(status, "td-secondary");
+    gtk_widget_add_css_class(view, "td-diagnostics-log");
+    gtk_widget_add_css_class(scroll, "td-log-frame");
 
     gtk_check_button_set_active(page->follow, TRUE);
     gtk_widget_set_sensitive(clear, FALSE);
@@ -1256,7 +1307,7 @@ static GtkWidget *diagnostics_build_log(DiagnosticsPage *page)
 
     gtk_text_view_set_editable(page->log_view, FALSE);
     gtk_text_view_set_monospace(page->log_view, TRUE);
-    gtk_text_view_set_wrap_mode(page->log_view, GTK_WRAP_NONE);
+    gtk_text_view_set_wrap_mode(page->log_view, GTK_WRAP_WORD_CHAR);
     gtk_text_view_set_left_margin(page->log_view, 8);
     gtk_text_view_set_right_margin(page->log_view, 8);
     gtk_text_view_set_top_margin(page->log_view, 6);
@@ -1279,7 +1330,7 @@ static GtkWidget *diagnostics_build_log(DiagnosticsPage *page)
                                    GTK_POLICY_AUTOMATIC,
                                    GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_min_content_height(
-        GTK_SCROLLED_WINDOW(scroll), 90);
+        GTK_SCROLLED_WINDOW(scroll), 64);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), view);
     gtk_widget_set_vexpand(scroll, TRUE);
     gtk_widget_set_hexpand(scroll, TRUE);
@@ -1298,12 +1349,46 @@ static GtkWidget *diagnostics_build_log(DiagnosticsPage *page)
     return box;
 }
 
+static gboolean diagnostics_init_split_idle(gpointer user_data)
+{
+    DiagnosticsPage *page = user_data;
+    int h;
+
+    page->split_source = 0u;
+    if (page->split_initialized || page->paned == NULL) {
+        return G_SOURCE_REMOVE;
+    }
+
+    h = gtk_widget_get_height(GTK_WIDGET(page->paned));
+    if (h > 140) {
+        int pos = CLAMP((int)((double)h * 0.58), 100, h - 100);
+        gtk_paned_set_position(page->paned, pos);
+        page->split_initialized = true;
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void diagnostics_paned_mapped(GtkWidget *widget, gpointer user_data)
+{
+    DiagnosticsPage *page = user_data;
+
+    (void)widget;
+
+    if (!page->split_initialized && page->split_source == 0u) {
+        page->split_source = g_idle_add(diagnostics_init_split_idle, page);
+    }
+}
+
 static void diagnostics_page_free(gpointer data)
 {
     DiagnosticsPage *page = data;
 
     if (page->log_source != 0u) {
         g_source_remove(page->log_source);
+    }
+
+    if (page->split_source != 0u) {
+        g_source_remove(page->split_source);
     }
 
     if (page->chooser != NULL) {
@@ -1325,7 +1410,7 @@ GtkWidget *tdc_ui_diagnostics_page_create(TdcUiApp *app)
     g_return_val_if_fail(app != NULL, NULL);
 
     page = g_new0(DiagnosticsPage, 1);
-    root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     page->app = app;
     page->root = root;
     page->updating = true;
@@ -1336,19 +1421,14 @@ GtkWidget *tdc_ui_diagnostics_page_create(TdcUiApp *app)
 
     gtk_widget_add_css_class(root, "td-page");
     gtk_widget_add_css_class(root, "td-diagnostics-page");
-    gtk_widget_set_margin_start(root, 16);
-    gtk_widget_set_margin_end(root, 16);
-    gtk_widget_set_margin_top(root, 14);
-    gtk_widget_set_margin_bottom(root, 14);
     gtk_widget_set_hexpand(root, TRUE);
     gtk_widget_set_vexpand(root, TRUE);
 
     gtk_box_append(GTK_BOX(root), diagnostics_build_toolbar(page));
     gtk_box_append(GTK_BOX(root), diagnostics_build_paths(page));
-    gtk_box_append(GTK_BOX(root),
-                   gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
 
     paned = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
+    page->paned = GTK_PANED(paned);
     table = diagnostics_build_table(page);
     log = diagnostics_build_log(page);
 
@@ -1356,13 +1436,15 @@ GtkWidget *tdc_ui_diagnostics_page_create(TdcUiApp *app)
     gtk_paned_set_end_child(GTK_PANED(paned), log);
     gtk_paned_set_resize_start_child(GTK_PANED(paned), TRUE);
     gtk_paned_set_resize_end_child(GTK_PANED(paned), TRUE);
-    gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
-    gtk_paned_set_shrink_end_child(GTK_PANED(paned), FALSE);
-    gtk_paned_set_position(GTK_PANED(paned), 300);
+    gtk_paned_set_shrink_start_child(GTK_PANED(paned), TRUE);
+    gtk_paned_set_shrink_end_child(GTK_PANED(paned), TRUE);
 
     gtk_widget_set_hexpand(paned, TRUE);
     gtk_widget_set_vexpand(paned, TRUE);
     gtk_box_append(GTK_BOX(root), paned);
+
+    g_signal_connect(paned, "map",
+                     G_CALLBACK(diagnostics_paned_mapped), page);
 
     page->updating = false;
     diagnostics_update_actions(page);

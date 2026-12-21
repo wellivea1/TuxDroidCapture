@@ -34,6 +34,30 @@ static void resolve_css_path(char out_path[TDC_PATH_MAX])
         return;
     }
 
+    /* Check paths relative to the running executable (works from any CWD). */
+    char exe_buf[TDC_PATH_MAX];
+    ssize_t exe_len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1u);
+    if (exe_len > 0) {
+        exe_buf[exe_len] = '\0';
+        char *slash = strrchr(exe_buf, '/');
+        if (slash != NULL) {
+            *slash = '\0';
+            static const char *const rel_candidates[] = {
+                "../../data/style.css",
+                "../data/style.css",
+                "../share/tuxdroid-capture/style.css",
+            };
+            for (size_t i = 0u; i < sizeof(rel_candidates) / sizeof(rel_candidates[0]); ++i) {
+                char probe[TDC_PATH_MAX];
+                int n = snprintf(probe, sizeof(probe), "%s/%s", exe_buf, rel_candidates[i]);
+                if (n > 0 && (size_t)n < sizeof(probe) && access(probe, R_OK) == 0) {
+                    (void)snprintf(out_path, TDC_PATH_MAX, "%s", probe);
+                    return;
+                }
+            }
+        }
+    }
+
     static const char *const candidates[] = {
         "data/style.css",
         "/usr/share/tuxdroid-capture/style.css",

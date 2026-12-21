@@ -649,8 +649,8 @@ GtkWidget *tdc_ui_qr_widget_new(void)
     GtkWidget *widget = gtk_drawing_area_new();
     QrMatrix *matrix = g_new0(QrMatrix, 1);
 
-    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(widget), 240);
-    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(widget), 240);
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(widget), 208);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(widget), 208);
     gtk_widget_set_halign(widget, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(widget, GTK_ALIGN_CENTER);
     gtk_widget_add_css_class(widget, "td-qr");

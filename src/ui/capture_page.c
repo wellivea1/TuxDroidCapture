@@ -5,6 +5,7 @@
 
 typedef struct CapturePage {
     TdcUiApp *app;
+    GtkWidget *workspace;
 
     GtkWidget *camera_toggle;
     GtkWidget *screen_toggle;
@@ -89,9 +90,9 @@ static GtkWidget *capture_note(const char *text)
     GtkWidget *label = capture_label(text);
 
     gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_max_width_chars(GTK_LABEL(label), 36);
-    gtk_widget_add_css_class(label, "dim-label");
-    gtk_widget_add_css_class(label, "td-muted");
+    gtk_widget_add_css_class(label, "td-hint");
     return label;
 }
 
@@ -99,7 +100,6 @@ static GtkWidget *capture_heading(const char *text)
 {
     GtkWidget *label = capture_label(text);
 
-    gtk_widget_add_css_class(label, "heading");
     gtk_widget_add_css_class(label, "td-section-title");
     return label;
 }
@@ -114,11 +114,36 @@ static GtkWidget *capture_badge(const char *text, TdcStatusTone tone)
 {
     GtkWidget *label = capture_label(text);
 
-    gtk_widget_add_css_class(label, "td-badge");
+    gtk_widget_add_css_class(label, "td-timing");
+    gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
+    tdc_ui_set_tone(label, tone);
+    return label;
+}
+
+static GtkWidget *capture_status_banner(const char *text, TdcStatusTone tone)
+{
+    GtkWidget *label = capture_label(text);
+
+    gtk_widget_add_css_class(label, "td-hint");
     gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_max_width_chars(GTK_LABEL(label), 36);
     tdc_ui_set_tone(label, tone);
     return label;
+}
+
+static GtkWidget *capture_timing_label(TdcSetting setting)
+{
+    switch (tdc_setting_timing(setting)) {
+    case TDC_TIMING_LIVE:
+        return capture_badge("Live", TDC_TONE_INFO);
+    case TDC_TIMING_RESTART:
+        return capture_badge("Restart", TDC_TONE_WARNING);
+    case TDC_TIMING_NEXT_START:
+        return capture_badge("Next start", TDC_TONE_NEUTRAL);
+    default:
+        return NULL;
+    }
 }
 
 static GtkWidget *capture_field(GtkWidget *parent,
@@ -126,24 +151,10 @@ static GtkWidget *capture_field(GtkWidget *parent,
                                 GtkWidget *control,
                                 TdcSetting setting)
 {
-    GtkWidget *group = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    GtkWidget *group = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
     GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     GtkWidget *label = capture_label(name);
-    GtkWidget *timing = NULL;
-
-    switch (tdc_setting_timing(setting)) {
-    case TDC_TIMING_LIVE:
-        timing = capture_badge("Live", TDC_TONE_INFO);
-        break;
-    case TDC_TIMING_RESTART:
-        timing = capture_badge("Restart", TDC_TONE_WARNING);
-        break;
-    case TDC_TIMING_NEXT_START:
-        timing = capture_badge("Next start", TDC_TONE_NEUTRAL);
-        break;
-    default:
-        break;
-    }
+    GtkWidget *timing = capture_timing_label(setting);
 
     gtk_widget_set_hexpand(label, TRUE);
     gtk_box_append(GTK_BOX(header), label);
@@ -164,14 +175,13 @@ static GtkWidget *capture_check_row(GtkWidget *parent,
                                     TdcSetting setting)
 {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    GtkWidget *timing;
-    bool live = tdc_setting_timing(setting) == TDC_TIMING_LIVE;
+    GtkWidget *timing = capture_timing_label(setting);
 
-    timing = capture_badge(live ? "Live" : "Restart",
-                           live ? TDC_TONE_INFO : TDC_TONE_WARNING);
     gtk_widget_set_hexpand(check, TRUE);
     gtk_box_append(GTK_BOX(box), check);
-    gtk_box_append(GTK_BOX(box), timing);
+    if (timing != NULL) {
+        gtk_box_append(GTK_BOX(box), timing);
+    }
     gtk_box_append(GTK_BOX(parent), box);
     return box;
 }
@@ -441,6 +451,7 @@ static GtkWidget *capture_dropdown(CapturePage *page,
     GtkStringList *model = gtk_string_list_new(strings);
     GtkWidget *drop = gtk_drop_down_new(G_LIST_MODEL(model), NULL);
 
+    tdc_ui_dropdown_set_ellipsized(GTK_DROP_DOWN(drop), 26);
     page->fields[setting] = drop;
     g_object_set_data(G_OBJECT(drop), "td-setting",
                       GUINT_TO_POINTER((guint)setting));
@@ -515,6 +526,7 @@ static void capture_build_custom(CapturePage *page, GtkWidget *parent)
 
     page->custom = custom;
     page->dimensions = dimensions;
+    gtk_widget_add_css_class(dimensions, "td-dimensions");
     page->automatic_size = gtk_check_button_new_with_label("Automatic size");
     page->width = capture_spin(page, TDC_SETTING_SIZE,
                                TDC_CONFIG_WIDTH_MIN, TDC_CONFIG_WIDTH_MAX,
@@ -545,7 +557,7 @@ static void capture_build_custom(CapturePage *page, GtkWidget *parent)
 
 static void capture_build_source(CapturePage *page, GtkWidget *inspector)
 {
-    GtkWidget *source = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *source = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     GtkWidget *camera;
     GtkWidget *display;
     GtkWidget *profile;
@@ -554,11 +566,12 @@ static void capture_build_source(CapturePage *page, GtkWidget *inspector)
     page->profile_controls = source;
     gtk_box_append(GTK_BOX(inspector), capture_heading("Source settings"));
 
-    page->restart_badge = capture_badge("Applying changes…",
-                                        TDC_TONE_WARNING);
-    page->next_badge = capture_badge("Changes apply at next start",
-                                     TDC_TONE_NEUTRAL);
-    page->invalid_badge = capture_badge("Invalid profile", TDC_TONE_ERROR);
+    page->restart_badge = capture_status_banner("Applying changes…",
+                                                TDC_TONE_WARNING);
+    page->next_badge = capture_status_banner("Changes apply at next start",
+                                             TDC_TONE_NEUTRAL);
+    page->invalid_badge = capture_status_banner("Invalid profile",
+                                                TDC_TONE_ERROR);
 
     gtk_widget_set_visible(page->restart_badge, FALSE);
     gtk_widget_set_visible(page->next_badge, FALSE);
@@ -611,7 +624,7 @@ static void capture_build_audio(CapturePage *page, GtkWidget *inspector)
     page->meter_text = GTK_LABEL(capture_label("—"));
     gtk_widget_set_hexpand(page->meter, TRUE);
     gtk_widget_set_valign(page->meter, GTK_ALIGN_CENTER);
-    gtk_widget_set_size_request(GTK_WIDGET(page->meter_text), 82, -1);
+    gtk_widget_add_css_class(GTK_WIDGET(page->meter_text), "td-meter-value");
     gtk_label_set_xalign(page->meter_text, 1.0f);
     gtk_level_bar_add_offset_value(GTK_LEVEL_BAR(page->meter),
                                    GTK_LEVEL_BAR_OFFSET_LOW, 48.0);
@@ -619,7 +632,7 @@ static void capture_build_audio(CapturePage *page, GtkWidget *inspector)
                                    GTK_LEVEL_BAR_OFFSET_HIGH, 57.0);
     gtk_level_bar_add_offset_value(GTK_LEVEL_BAR(page->meter),
                                    GTK_LEVEL_BAR_OFFSET_FULL, 60.0);
-    gtk_widget_add_css_class(page->meter, "td-meter");
+    gtk_widget_add_css_class(page->meter, "td-audio-meter");
     tdc_ui_set_accessible_name(page->meter,
                                "Phone microphone input level before mute");
 
@@ -629,7 +642,6 @@ static void capture_build_audio(CapturePage *page, GtkWidget *inspector)
     gtk_box_append(GTK_BOX(details), level);
 
     mute = capture_check(page, TDC_SETTING_MUTE_OUTPUT, "Mute output");
-    page->app->mute_toggle = GTK_CHECK_BUTTON(mute);
     capture_check_row(details, mute, TDC_SETTING_MUTE_OUTPUT);
     page->mute_hint = capture_note("Phone microphone is still active.");
     gtk_box_append(GTK_BOX(details), page->mute_hint);
@@ -712,6 +724,8 @@ static GtkWidget *capture_build_toolbar(CapturePage *page)
     gtk_box_append(GTK_BOX(toggle), page->camera_toggle);
     gtk_box_append(GTK_BOX(toggle), page->screen_toggle);
     app->video_source = toggle;
+    app->video_source_camera = page->camera_toggle;
+    app->video_source_screen = page->screen_toggle;
     tdc_ui_set_accessible_name(toggle, "Video source");
     tdc_ui_set_accessible_name(page->camera_toggle, "Phone camera");
     tdc_ui_set_accessible_name(page->screen_toggle, "Phone screen");
@@ -728,60 +742,228 @@ static GtkWidget *capture_build_toolbar(CapturePage *page)
                              "Refresh devices", "view-refresh-symbolic");
     gtk_button_set_has_frame(GTK_BUTTON(refresh), FALSE);
     gtk_widget_add_css_class(refresh, "flat");
+    gtk_widget_add_css_class(refresh, "td-refresh");
 
     gtk_box_append(GTK_BOX(toolbar), capture_label("Device"));
     gtk_box_append(GTK_BOX(toolbar), app->device_chooser);
-    gtk_box_append(GTK_BOX(toolbar), capture_label("Video source"));
-    gtk_box_append(GTK_BOX(toolbar), toggle);
     gtk_box_append(GTK_BOX(toolbar), refresh);
+    gtk_box_append(GTK_BOX(toolbar), capture_label("Source"));
+    gtk_box_append(GTK_BOX(toolbar), toggle);
 
     return toolbar;
+}
+
+/*
+ * Responsive Capture workspace container:
+ *  - Preview visible: allocates inspector = clamp(round(w*0.30/8)*8, 288, 360)
+ *    on the right and gives all remaining width to the preview on the left.
+ *  - Preview hidden: collapses the preview into a compact top strip and
+ *    reclaims the workspace below for a centered width-capped inspector.
+ */
+typedef struct TdcCaptureWorkspace {
+    GtkWidget parent_instance;
+    GtkWidget *preview;
+    GtkWidget *inspector;
+    bool preview_hidden;
+} TdcCaptureWorkspace;
+
+typedef struct TdcCaptureWorkspaceClass {
+    GtkWidgetClass parent_class;
+} TdcCaptureWorkspaceClass;
+
+G_DEFINE_TYPE(TdcCaptureWorkspace, tdc_capture_workspace, GTK_TYPE_WIDGET)
+
+static GtkSizeRequestMode workspace_request_mode(GtkWidget *widget)
+{
+    (void)widget;
+    return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH;
+}
+
+static void workspace_measure(GtkWidget *widget,
+                              GtkOrientation orientation,
+                              int for_size,
+                              int *minimum,
+                              int *natural,
+                              int *minimum_baseline,
+                              int *natural_baseline)
+{
+    TdcCaptureWorkspace *ws = (TdcCaptureWorkspace *)widget;
+
+    if (orientation == GTK_ORIENTATION_HORIZONTAL) {
+        if (ws->preview_hidden) {
+            *minimum = 288;
+            *natural = 720;
+        } else {
+            *minimum = 280 + 8 + 260;
+            *natural = 756 + 12 + 328;
+        }
+    } else {
+        if (ws->preview_hidden) {
+            int ph_min = 36, ph_nat = 36;
+            if (ws->preview != NULL && gtk_widget_should_layout(ws->preview)) {
+                gtk_widget_measure(ws->preview, GTK_ORIENTATION_VERTICAL,
+                                   for_size, &ph_min, &ph_nat, NULL, NULL);
+            }
+            *minimum = ph_min + 8 + 140;
+            *natural = MAX(*minimum, ph_nat + 8 + 420);
+        } else {
+            *minimum = 180;
+            *natural = 480;
+        }
+    }
+
+    if (minimum_baseline != NULL) {
+        *minimum_baseline = -1;
+    }
+    if (natural_baseline != NULL) {
+        *natural_baseline = -1;
+    }
+}
+
+static void workspace_allocate(GtkWidget *widget,
+                               int width,
+                               int height,
+                               int baseline)
+{
+    TdcCaptureWorkspace *ws = (TdcCaptureWorkspace *)widget;
+
+    (void)baseline;
+
+    if (ws->preview_hidden) {
+        int ph_min = 36, ph_nat = 36;
+        int prev_h;
+        int insp_w;
+        int insp_x;
+        int insp_y;
+        int insp_h;
+
+        if (ws->preview != NULL && gtk_widget_should_layout(ws->preview)) {
+            gtk_widget_measure(ws->preview, GTK_ORIENTATION_VERTICAL,
+                               width, &ph_min, &ph_nat, NULL, NULL);
+            prev_h = MAX(ph_min, MIN(ph_nat, 48));
+            GtkAllocation pa = { 0, 0, MAX(width, 1), MAX(prev_h, 1) };
+            gtk_widget_size_allocate(ws->preview, &pa, -1);
+        } else {
+            prev_h = 0;
+        }
+
+        if (ws->inspector != NULL && gtk_widget_should_layout(ws->inspector)) {
+            insp_y = prev_h > 0 ? prev_h + 8 : 0;
+            insp_h = MAX(1, height - insp_y);
+            insp_w = MIN(width, 720);
+            insp_x = (width - insp_w) / 2;
+            GtkAllocation ia = { insp_x, insp_y, MAX(insp_w, 1), insp_h };
+            gtk_widget_size_allocate(ws->inspector, &ia, -1);
+        }
+        return;
+    }
+
+    int gap = width < 860 ? 8 : 12;
+    int insp_w = (int)lround(((double)width * 0.30) / 8.0) * 8;
+    insp_w = CLAMP(insp_w, 288, 360);
+    if (width - gap - insp_w < 280) {
+        insp_w = MAX(240, width - gap - 280);
+    }
+    int prev_w = MAX(1, width - gap - insp_w);
+
+    if (ws->preview != NULL && gtk_widget_should_layout(ws->preview)) {
+        GtkAllocation pa = { 0, 0, prev_w, MAX(height, 1) };
+        gtk_widget_size_allocate(ws->preview, &pa, -1);
+    }
+    if (ws->inspector != NULL && gtk_widget_should_layout(ws->inspector)) {
+        GtkAllocation ia = { prev_w + gap, 0, MAX(insp_w, 1), MAX(height, 1) };
+        gtk_widget_size_allocate(ws->inspector, &ia, -1);
+    }
+}
+
+static void workspace_dispose(GObject *object)
+{
+    TdcCaptureWorkspace *ws = (TdcCaptureWorkspace *)object;
+
+    if (ws->preview != NULL) {
+        gtk_widget_unparent(ws->preview);
+        ws->preview = NULL;
+    }
+    if (ws->inspector != NULL) {
+        gtk_widget_unparent(ws->inspector);
+        ws->inspector = NULL;
+    }
+
+    G_OBJECT_CLASS(tdc_capture_workspace_parent_class)->dispose(object);
+}
+
+static void tdc_capture_workspace_class_init(TdcCaptureWorkspaceClass *klass)
+{
+    GtkWidgetClass *widget_class = GTK_WIDGET_CLASS(klass);
+
+    widget_class->get_request_mode = workspace_request_mode;
+    widget_class->measure = workspace_measure;
+    widget_class->size_allocate = workspace_allocate;
+    G_OBJECT_CLASS(klass)->dispose = workspace_dispose;
+}
+
+static void tdc_capture_workspace_init(TdcCaptureWorkspace *ws)
+{
+    gtk_widget_add_css_class(GTK_WIDGET(ws), "td-workspace");
+    gtk_widget_set_hexpand(GTK_WIDGET(ws), TRUE);
+    gtk_widget_set_vexpand(GTK_WIDGET(ws), TRUE);
+}
+
+void tdc_ui_capture_set_preview_hidden(TdcUiApp *app, bool hidden)
+{
+    CapturePage *page;
+    TdcCaptureWorkspace *ws;
+
+    if (app == NULL || app->capture_page == NULL) {
+        return;
+    }
+    page = g_object_get_data(G_OBJECT(app->capture_page), "td-capture-page");
+    if (page == NULL || page->workspace == NULL) {
+        return;
+    }
+    ws = (TdcCaptureWorkspace *)page->workspace;
+    if (ws->preview_hidden != hidden) {
+        ws->preview_hidden = hidden;
+        gtk_widget_queue_resize(page->workspace);
+    }
 }
 
 GtkWidget *tdc_ui_capture_page_create(TdcUiApp *app)
 {
     CapturePage *page = g_new0(CapturePage, 1);
-    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    GtkWidget *workspace = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    GtkWidget *left = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    TdcCaptureWorkspace *ws =
+        g_object_new(tdc_capture_workspace_get_type(), NULL);
     GtkWidget *scroll = gtk_scrolled_window_new();
-    GtkWidget *inspector = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *inspector = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
 
     page->app = app;
+    page->workspace = GTK_WIDGET(ws);
     page->last_size = (TdcSize){1920u, 1080u};
     page->displayed_peak = -60.0;
     g_object_set_data_full(G_OBJECT(root), "td-capture-page", page, g_free);
 
     gtk_widget_add_css_class(root, "td-page");
     gtk_widget_add_css_class(root, "td-capture-page");
-    gtk_widget_set_margin_start(root, 12);
-    gtk_widget_set_margin_end(root, 12);
-    gtk_widget_set_margin_top(root, 12);
-    gtk_widget_set_margin_bottom(root, 12);
+    gtk_widget_set_hexpand(root, TRUE);
+    gtk_widget_set_vexpand(root, TRUE);
 
     gtk_box_append(GTK_BOX(root), capture_build_toolbar(page));
-    gtk_widget_set_hexpand(workspace, TRUE);
-    gtk_widget_set_vexpand(workspace, TRUE);
-    gtk_widget_set_hexpand(left, TRUE);
-    gtk_widget_set_vexpand(left, TRUE);
-    gtk_widget_set_hexpand(app->preview_widget, TRUE);
-    gtk_widget_set_vexpand(app->preview_widget, TRUE);
-    gtk_box_append(GTK_BOX(left), app->preview_widget);
-    gtk_box_append(GTK_BOX(workspace), left);
 
     gtk_widget_add_css_class(scroll, "td-inspector");
     gtk_widget_set_hexpand(scroll, FALSE);
     gtk_widget_set_vexpand(scroll, TRUE);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
                                    GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(scroll),
-                                               336);
-    gtk_scrolled_window_set_max_content_width(GTK_SCROLLED_WINDOW(scroll),
-                                               352);
     gtk_scrolled_window_set_propagate_natural_width(
         GTK_SCROLLED_WINDOW(scroll), FALSE);
+    gtk_scrolled_window_set_propagate_natural_height(
+        GTK_SCROLLED_WINDOW(scroll), FALSE);
+    gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(scroll),
+                                              FALSE);
     gtk_widget_set_margin_end(inspector, 8);
-    gtk_widget_set_margin_bottom(inspector, 8);
+    gtk_widget_set_valign(inspector, GTK_ALIGN_START);
+    gtk_widget_set_vexpand(inspector, FALSE);
 
     capture_build_source(page, inspector);
     capture_build_audio(page, inspector);
@@ -789,8 +971,13 @@ GtkWidget *tdc_ui_capture_page_create(TdcUiApp *app)
     capture_build_advanced(page, inspector);
 
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), inspector);
-    gtk_box_append(GTK_BOX(workspace), scroll);
-    gtk_box_append(GTK_BOX(root), workspace);
+
+    ws->preview = app->preview_widget;
+    ws->inspector = scroll;
+    gtk_widget_set_parent(ws->preview, GTK_WIDGET(ws));
+    gtk_widget_set_parent(ws->inspector, GTK_WIDGET(ws));
+
+    gtk_box_append(GTK_BOX(root), GTK_WIDGET(ws));
 
     return root;
 }
@@ -1136,6 +1323,11 @@ static void capture_sync_meter(CapturePage *page,
 
     if (gtk_widget_get_root(page->meter) != NULL
         && !gtk_widget_get_mapped(page->meter)) {
+        if (page->meter_valid) {
+            gtk_level_bar_set_value(GTK_LEVEL_BAR(page->meter), 0.0);
+            gtk_label_set_text(page->meter_text, "—");
+            tdc_ui_set_tone(GTK_WIDGET(page->meter_text), TDC_TONE_NEUTRAL);
+        }
         page->meter_valid = false;
         return;
     }
