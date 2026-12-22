@@ -46,6 +46,26 @@ class AttributionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plot.analyze([capture("a", 1)] * 2, [preview("a", 1)], warmup=0)
 
+    def test_gtk_frame_clock_can_start_before_upload(self):
+        row = capture("a", 1)
+        row.update(render_start_ms=1004.5, convert_end_ms=1005)
+        shown = preview("a", 1)
+        shown.update(present_start_ms=1004)
+        _, _, report = plot.analyze([row], [shown], warmup=0)
+        self.assertEqual(report["metrics"]["render_queue"]["p50_ms"], 0.5)
+        self.assertEqual(report["metrics"]["convert"]["p50_ms"], 0.5)
+
+    def test_output_only_uses_delayed_picture(self):
+        rows = [capture("a", i, 1000 + 10 * i) for i in range(1, 6)]
+        for row, frame in zip(rows[2:], [1, 1, 3]):
+            row.update(output_frame=frame, output_ms=row["packet_ms"] + 6)
+        _, _, report = plot.analyze(rows, [], warmup=0)
+        self.assertEqual(report["metrics"]["packet_to_publish"]["p50_ms"], 5)
+        self.assertEqual(report["metrics"]["packet_to_output"]["p50_ms"], 26)
+        self.assertEqual(report["metrics"]["output_interval"]["p50_ms"], 10)
+        self.assertEqual(report["output_repeats"], 1)
+        self.assertEqual(report["output_skipped_frames"], 1)
+
     def test_receiver_is_cadence_only(self):
         _, series, report = plot.analyze([capture("a", 1)], [preview("a", 1)],
             [dict(frame=1, callback_ms=1010), dict(frame=2, callback_ms=1043)], warmup=0)

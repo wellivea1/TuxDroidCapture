@@ -28,6 +28,9 @@ typedef struct TdcCaptureTimingRow {
     double   source_pts_ms;
     double   target_ms;     /* Scheduled publication */
     uint64_t queued;        /* Decoded frames waiting behind this one */
+    double   render_start_ms;
+    uint64_t output_frame;  /* Picture offered to outputs after sync delay, or 0 */
+    double   output_ms;     /* End of output handoff, NaN if none */
 } TdcCaptureTimingRow;
 
 typedef struct TdcPreviewTimingRow {

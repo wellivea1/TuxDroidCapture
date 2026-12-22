@@ -58,7 +58,8 @@ TdcError tdc_v4l2_sink_commit_frame(TdcV4l2Sink *sink, uint64_t pts_ns);
 void     tdc_v4l2_sink_abort_frame(TdcV4l2Sink *sink);
 
 /* Writes one tight NV12 or I420 frame (converting NV12->I420 or repacking
- * padded bytesperline automatically when needed) using MMAP or write(). */
+ * padded bytesperline automatically when needed) using MMAP or write().
+ * TDC_ERR_BUSY means skip this picture and try the next one. */
 TdcError tdc_v4l2_sink_write_frame(TdcV4l2Sink *sink,
                                    const uint8_t *pixels,
                                    size_t size,

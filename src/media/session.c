@@ -83,7 +83,7 @@ struct TdcMediaSession {
     _Atomic uint64_t    video_epoch;
     uint64_t            video_seq;
     uint64_t            last_publish_us;
-    uint64_t            dropped_frames;
+    _Atomic uint64_t    dropped_frames;
     uint64_t            late_frames;
     TdcGeneration       reported_epoch;
     uint64_t            reported_us;
@@ -268,10 +268,10 @@ static uint64_t paced_target(const TdcMediaSession *s,
                              double frame_dt_us,
                              uint32_t queued_behind)
 {
-    /* After a stall longer than the playout delay, catch up at up to 88% of the
-     * source interval rather than dumping the queued frames back-to-back. */
+    /* After a stall longer than the playout delay, space queued frames apart.
+     * Recover faster when at least three more pictures are already waiting. */
     if (s->last_publish_us != 0u && queued_behind > 0u) {
-        uint64_t min_step = (uint64_t)(frame_dt_us * ((queued_behind >= 8u) ? 0.78 : 0.88));
+        uint64_t min_step = (uint64_t)(frame_dt_us * ((queued_behind >= 3u) ? 0.78 : 0.88));
         uint64_t max_step = (uint64_t)(frame_dt_us * 1.15);
         if (target_us < s->last_publish_us + min_step) {
             return s->last_publish_us + min_step;
@@ -341,12 +341,14 @@ static uint64_t schedule_finished(TdcMediaSession *s, const TdcDecodedSlot *slot
     uint64_t target_us = tdc_av_clock_frame_ready(&s->av_clk, slot->pts_us,
                                                   slot->decoded_us,
                                                   finished_us - started_us);
+    double deadline_us = (double)slot->pts_us + s->av_clk.offset_us
+                         + s->av_clk.target_playout_delay_us;
     *frame_dt_us = s->av_clk.frame_interval_us;
     pthread_mutex_unlock(&s->clk_mu);
     if (s->plan.start_options.pacing != TDC_PACING_SMOOTH) {
         return finished_us;
     }
-    if (finished_us > target_us + 1000ULL) {
+    if ((double)finished_us > deadline_us + 1000.0) {
         s->late_frames++;
     }
     return paced_target(s, target_us, *frame_dt_us, queued_behind);
@@ -354,7 +356,8 @@ static uint64_t schedule_finished(TdcMediaSession *s, const TdcDecodedSlot *slot
 
 static void trace_frame(TdcMediaSession *s, const TdcDecodedSlot *slot,
                         uint64_t rendered_us, uint64_t target_us,
-                        uint64_t published_us, uint32_t queued)
+                        uint64_t published_us, uint32_t queued,
+                        uint64_t started_us, uint64_t output_frame, uint64_t output_us)
 {
     pthread_mutex_lock(&s->live_mu);
     if (s->timing != NULL) {
@@ -374,6 +377,9 @@ static void trace_frame(TdcMediaSession *s, const TdcDecodedSlot *slot,
             .source_pts_ms = (double)slot->pts_us / 1000.0,
             .target_ms = (double)target_us / 1000.0,
             .queued = queued,
+            .render_start_ms = (double)started_us / 1000.0,
+            .output_frame = output_frame,
+            .output_ms = output_us ? (double)output_us / 1000.0 : NAN,
         };
         (void)tdc_timing_csv_write_capture(s->timing, &row);
         s->traced_pts_us = slot->pts_us;
@@ -431,7 +437,7 @@ static void render_decoded_slot(TdcMediaSession *s,
         }
         uint64_t pub_us = tdc_clock_monotonic_ns() / 1000ULL;
         s->last_publish_us = pub_us;
-        trace_frame(s, slot, started_us, target_us, pub_us, queued_behind);
+        trace_frame(s, slot, started_us, target_us, pub_us, queued_behind, started_us, 0, 0);
         report_video_frame(s, slot, pub_us);
         return;
     }
@@ -849,6 +855,23 @@ static void render_decoded_slot(TdcMediaSession *s,
         v4l2_direct_primary = false;
     }
 
+    /* Prepare the delayed pictures before the pacing wait. Copying them
+     * after the deadline adds a variable full-frame copy cost to each tick. */
+    int offset = s->deps.outputs ? atomic_load(&s->deps.outputs->mic.mix.offset) : 0;
+    uint8_t *secondary = !v4l2_active ? NULL :
+        (v4l2_direct_primary || v4l2_direct_secondary) ? v4l2_mmap_ptr :
+        v4l2_diff_size ? (v4l2_sec_ok ? s->out_nv12 : NULL) : primary_nv12_dst;
+    uint64_t layout = ((uint64_t)pw_w << 40) | ((uint64_t)pw_h << 24)
+                    | ((uint64_t)pw_fmt << 16) | ((uint64_t)pw_active << 1) | v4l2_active;
+    TdcDelayStamp stamp = {slot->pts_us, slot->arrival_us, s->video_seq};
+    if (out_ok && !tdc_delay_frame(&s->delay, stamp, slot->video_epoch, layout, -offset,
+                                   pw_slot_ptr, pw_bytes, secondary,
+                                   v4l2_diff_size ? v4l2_nv12_bytes : primary_nv12_bytes)) {
+        if (v4l2_direct_primary || v4l2_direct_secondary)
+            tdc_v4l2_sink_abort_frame(s->deps.v4l2_sink);
+        out_ok = false;
+    }
+
     uint64_t rendered_us = tdc_clock_monotonic_ns() / 1000ULL;
     uint64_t target_us = schedule_finished(s, slot, started_us, rendered_us,
                                            queued_behind, &frame_dt_us);
@@ -870,36 +893,19 @@ static void render_decoded_slot(TdcMediaSession *s,
     uint64_t pub_ns = tdc_clock_monotonic_ns();
     uint64_t pub_us = pub_ns / 1000ULL;
     s->last_publish_us = pub_us;
-    trace_frame(s, slot, rendered_us, target_us, pub_us, queued_behind);
+    uint64_t output_us = 0;
 
-    int offset=s->deps.outputs ? atomic_load(&s->deps.outputs->mic.mix.offset) : 0;
-    uint8_t *secondary = !v4l2_active ? NULL :
-        (v4l2_direct_primary || v4l2_direct_secondary) ? v4l2_mmap_ptr :
-        v4l2_diff_size ? (v4l2_sec_ok ? s->out_nv12 : NULL) : primary_nv12_dst;
-    uint64_t layout=((uint64_t)pw_w<<40) | ((uint64_t)pw_h<<24) |
-        ((uint64_t)pw_fmt<<16) | ((uint64_t)pw_active<<1) | v4l2_active;
-    if (out_ok && !tdc_delay_frame(&s->delay,pub_ns,slot->video_epoch,layout,-offset,
-                                    pw_slot_ptr,pw_bytes,secondary,
-                                    v4l2_diff_size?v4l2_nv12_bytes:primary_nv12_bytes)) {
-        if (v4l2_direct_primary || v4l2_direct_secondary)
-            tdc_v4l2_sink_abort_frame(s->deps.v4l2_sink);
-        out_ok=false;
-    }
-    /* 4. Publish to virtual camera outputs immediately at the exact paced instant! */
+    /* 4. Count a handoff only when an output accepts the picture. */
     if (out_ok) {
+        bool sent = false;
         if (pw_active && pw_slot_ptr != NULL && pw_slot_idx != UINT32_MAX) {
             tdc_outputs_set_video_gate(s->deps.outputs,
                                        s->plan.token.session_gen,
                                        slot->video_epoch,
                                        TDC_VIDEO_CONTENT_LIVE_FRAME);
-            (void)tdc_outputs_commit_video_slot(s->deps.outputs,
-                                                pw_slot_idx,
-                                                pw_bytes,
-                                                pw_w, pw_h, pw_fmt,
-                                                s->plan.token.session_gen,
-                                                slot->video_epoch,
-                                                s->video_seq,
-                                                pub_ns);
+            sent = tdc_outputs_commit_video_slot(s->deps.outputs, pw_slot_idx, pw_bytes,
+                                                 pw_w, pw_h, pw_fmt, s->plan.token.session_gen,
+                                                 slot->video_epoch, s->video_seq, pub_ns);
         }
         if (v4l2_active) {
             TdcError verr = TDC_ERR_INVALID_STATE;
@@ -914,10 +920,14 @@ static void render_decoded_slot(TdcMediaSession *s,
                                                     primary_nv12_dst, primary_nv12_bytes,
                                                     TDC_SLATE_FMT_NV12, pub_ns);
             }
+            sent = sent || verr == TDC_OK;
             if (verr == TDC_OK && !s->v4l2_streaming_reported) {
                 s->v4l2_streaming_reported = true;
                 emit_v4l2_report(s);
             }
+        }
+        if (sent) {
+            output_us = tdc_clock_monotonic_ns() / 1000ULL;
         }
     }
 
@@ -981,6 +991,9 @@ static void render_decoded_slot(TdcMediaSession *s,
         }
     }
     free(ppix);
+
+    trace_frame(s, slot, rendered_us, target_us, pub_us, queued_behind, started_us,
+                output_us ? s->delay.ready_frame : 0, output_us);
 
     /* 6. Emit metadata-only video frame report to controller. */
     report_video_frame(s, slot, tdc_clock_monotonic_ns() / 1000ULL);

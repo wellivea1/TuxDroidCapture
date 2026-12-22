@@ -66,8 +66,9 @@ static void *producer(void *unused)
         if (i % 3 == 0) {
             memset(image, (i % 70 < 9) ? 220 : 38, 1280 * 720);
             memset(image + 1280 * 720, 128, 1280 * 720 / 2);
-            if (tdc_delay_frame(&q, now, 1, 1, -mgr->mic.mix.offset, image, 1280 * 720 * 3 / 2, NULL,
-                                0))
+            TdcDelayStamp stamp = {(int64_t)(now / 1000), now / 1000, i + 1};
+            if (tdc_delay_frame(&q, stamp, 1, 1, -mgr->mic.mix.offset, image,
+                                1280 * 720 * 3 / 2, NULL, 0))
                 tdc_outputs_publish_video_frame(mgr, image, 1280 * 720 * 3 / 2, 1280, 720,
                                                 TDC_SLATE_FMT_NV12, 1, 1, ++sequence);
         }
@@ -85,12 +86,35 @@ static void test_dsp(void)
 {
     TdcVideoDelay q = {0};
     uint8_t a = 1, b = 12;
-    assert(!tdc_delay_frame(&q, 100000000, 1, 1, 50, &a, 1, &b, 1));
+    assert(!tdc_delay_frame(&q, (TdcDelayStamp){100000, 100000, 1}, 1, 1, 50, &a, 1, &b, 1));
     a = 2;
     b = 25;
-    assert(tdc_delay_frame(&q, 150000000, 1, 1, 50, &a, 1, &b, 1));
+    assert(tdc_delay_frame(&q, (TdcDelayStamp){150000, 150000, 2}, 1, 1, 50, &a, 1, &b, 1));
     assert(a == 1 && b == 12);
-    assert(!tdc_delay_frame(&q, 180000000, 2, 1, 50, &a, 1, &b, 1));
+    assert(!tdc_delay_frame(&q, (TdcDelayStamp){180000, 180000, 3}, 2, 1, 50, &a, 1, &b, 1));
+    /* Three frames at 60 Hz. Alternating host jitter straddles the
+     * boundary, while the source clock advances by exactly three frames. */
+    for (unsigned i = 0; i < 200; ++i) {
+        int64_t pts = (int64_t)i * 1000000 / 60;
+        TdcDelayStamp stamp = {pts, 1000000 + (uint64_t)pts + (i % 2) * 5000, i + 1};
+        a = i;
+        b = 255 - i;
+        bool ready = tdc_delay_frame(&q, stamp, 3, 1, 50, &a, 1, &b, 1);
+        assert(ready == (i >= 3));
+        if (ready) {
+            assert(a == i - 3 && b == 255 - (i - 3));
+            assert(q.ready_frame == i - 2);
+        }
+    }
+    /* Rewinding within an epoch empties the queue. A missing source
+     * timestamp then advances by host time. */
+    a = 80;
+    assert(!tdc_delay_frame(&q, (TdcDelayStamp){0, 9000000, 201}, 3, 1, 50, &a, 1, &b, 1));
+    a = 81;
+    assert(tdc_delay_frame(&q, (TdcDelayStamp){0, 9050000, 202}, 3, 1, 50, &a, 1, &b, 1));
+    assert(a == 80 && q.ready_frame == 201);
+    assert(tdc_delay_frame(&q, (TdcDelayStamp){0, 9060000, 203}, 3, 1, 0, &a, 1, &b, 1));
+    assert(q.ready_frame == 203 && q.bytes == NULL);
     free(q.bytes);
     TdcOutputManager *out = calloc(1, sizeof(*out));
     assert(out);

@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 
 /* Four live GPU scalers matching WinDroidCapture & mpv/libplacebo math:
  *   axis.w == 0: Separable Lanczos-3 pass (degree-9 Chebyshev poly in x^2/9, zero sin/LUT TMU)
@@ -92,6 +93,33 @@ void main() {
 
         vec3 sum = vec3(0.0);
         float total = 0.0;
+
+        /* For a pixel-aligned 3:2 reduction (e.g. 1080p to 720p), the
+         * four sampling phases are reflections of one quarter-pixel kernel.
+         * Use the same weights and edge clamp, but let the compiler fold
+         * the entire footprint and all polynomial evaluations to constants. */
+        if (all(equal(scale, vec2(1.5)))
+            && all(lessThan(abs(abs(rel - 0.5) - 0.25), vec2(0.0005)))) {
+            ivec2 flip = ivec2(greaterThan(rel, vec2(0.5)));
+            ivec2 origin = ibase + flip;
+            ivec2 dir = 1 - 2 * flip;
+            [[unroll]] for (int y = -4; y <= 5; ++y) {
+                [[unroll]] for (int x = -4; x <= 5; ++x) {
+                    ivec2 tap = ivec2(x, y);
+                    vec2 d = (vec2(0.25) - vec2(tap)) * (1.0 / 1.5);
+                    float u = dot(d, d) * inv_radius2;
+                    if (u <= 1.0) {
+                        float w = ewa_weight_u(u);
+                        ivec2 at = clamp(origin + dir * tap, ivec2(0), max_coord);
+                        sum = fma(vec3(w), texelFetch(image_nearest, at, 0).rgb, sum);
+                        total += w;
+                    }
+                }
+            }
+            vec3 res = sum / total;
+            frag_color = vec4(mix(res, clamp(res, lo, hi), 0.7), 1.0);
+            return;
+        }
 
         float max_dy_px = radius * scale.y;
         int y_lo = max(-bound.y + 1, int(ceil(rel.y - max_dy_px)));

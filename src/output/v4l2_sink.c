@@ -6,7 +6,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/videodev2.h>
-#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -140,15 +139,9 @@ static int32_t acquire_mmap_buf_index(TdcV4l2Sink *sink)
     dq.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
     dq.memory = V4L2_MEMORY_MMAP;
     if (xioctl(sink->fd, VIDIOC_DQBUF, &dq) != 0) {
-        if (errno == EAGAIN) {
-            /* Wait up to 8 ms for output buffer readiness, never blocking preview. */
-            struct pollfd pfd = { .fd = sink->fd, .events = POLLOUT, .revents = 0 };
-            if (poll(&pfd, 1u, 8) <= 0 || xioctl(sink->fd, VIDIOC_DQBUF, &dq) != 0) {
-                return -1;
-            }
-        } else {
-            return -1;
-        }
+        /* The render thread also drives preview and PipeWire. On EAGAIN
+         * compose into staging and retry at commit, without polling here. */
+        return -1;
     }
     if (dq.index >= sink->buf_count) {
         return -1;
@@ -486,8 +479,8 @@ TdcError tdc_v4l2_sink_write_frame_ts(TdcV4l2Sink *sink,
             sink->held_buf_idx = -1;
             return queue_mmap_buf_index(sink, (uint32_t)idx, pts_ns);
         }
-        /* Transient EAGAIN: drop this frame cleanly without stalling preview. */
-        return TDC_OK;
+        /* The consumer still owns the buffers. No picture was queued. */
+        return TDC_ERR_BUSY;
     }
 
     const uint8_t *src = pixels;
@@ -513,7 +506,7 @@ TdcError tdc_v4l2_sink_write_frame_ts(TdcV4l2Sink *sink,
     } while (w < 0 && errno == EINTR);
 
     if (w < 0 && errno == EAGAIN) {
-        return TDC_OK;
+        return TDC_ERR_BUSY;
     }
     if (w != (ssize_t)to_write) {
         sink->report.state = TDC_V4L2_FAILED;

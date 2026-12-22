@@ -47,10 +47,31 @@ Most connection or device issues can be diagnosed directly inside the app using 
 
 ## Video stutters
 
-- In **Settings**, use **Smooth** pacing. It holds each frame just long enough for the slowest recent one to be ready, usually 10–30 ms over USB and more on bursty Wi-Fi. **Minimum latency** never waits, so every irregularity in the connection is visible.
+- In **Settings**, use **Smooth** pacing. It estimates the frame interval from the source timestamps and buffers recurring transport, decode and rendering delays. It adapts to bursty Wi-Fi and lets isolated stalls age out without holding the buffer at the worst observed delay. **Minimum latency** never waits, so every irregularity in the connection is visible.
 - Check that the app is an optimized build. Build folders created before December 2026 are not. See [Building](BUILDING.md).
-- The preview shows one repeated frame every few seconds when the camera and your display run at slightly different rates, such as 59.5 and 60 Hz. The virtual camera is not affected.
-- To see where time goes, turn on **Diagnostics → Timing trace** and choose a folder. `capture.csv` lists when each frame arrived, was decoded, composed, due and published. `preview.csv` lists when it reached the screen. The files contain times only. `TDC_TIMING_TRACE=<folder>` starts the same trace with the app.
+- Check the camera rate, preferred output rate and receiving app separately. A 60 fps camera can feed a 30 fps stream. A camera delivering 59.5 fps on a 60 Hz display also causes a repeated refresh about every two seconds, even when every source picture reaches the virtual camera.
+- If a V4L2 consumer keeps all its buffers busy, TuxDroid retries at publication and skips that output picture if necessary. The preview and PipeWire continue running.
+### Measuring a hitch
+
+Turn on **Diagnostics → Timing trace** and choose a fresh folder, or start the app with `TDC_TIMING_TRACE=<folder>`. Connect a receiver and let capture run for at least 20 seconds. Traces contain numeric timestamps, frame IDs and counters. They contain no pictures or sound.
+
+From the project root, replace `TRACE` with that folder and run the following command to generate `timing-summary.json`. The default analysis skips two seconds of warmup. Use `--warmup 0` to inspect startup.
+
+```sh
+python3 scripts/plot-timing.py --capture TRACE/capture.csv --out TRACE/report --fps 60
+```
+
+Add `--preview TRACE/preview.csv` for display timings and charts when the preview is visible. Chart rendering uses NumPy and Matplotlib. Set `--fps` to the reference rate you want to compare against.
+
+| Measurement | What it shows |
+| --- | --- |
+| `packet_interval` and `source_pts_interval` | Host arrivals versus source timing. Large arrival gaps with steady source timestamps indicate a burst between capture and decoding. |
+| `packet_to_publish` | Host time from packet arrival to the pacing tick for that picture, before any intentional video delay. |
+| `packet_to_output` | Host time from the original picture’s arrival through the scene delay to output handoff. The report matches `output_frame` to the original `frame` in the same session. |
+| `output_interval`, `output_repeats`, `output_skipped_frames` | Spacing and picture continuity at successful output handoffs. Changes to the sync setting and memory limits at large resolutions can also change picture continuity. |
+| `preview_interval` | Intervals between confirmed display presentations. |
+
+The handoff timestamp is recorded when at least one virtual output accepts the picture. A receiving app can buffer, repeat or discard frames afterward. Phone encoding, USB transit before packet arrival and the receiving app’s display delay are outside the host latency measurements.
 
 ---
 

@@ -75,6 +75,34 @@ static void test_smooth_pacing_covers_processing(void)
     assert(latency == 9000u);
 }
 
+static void test_pacing_startup(void)
+{
+    TdcAvClock clk;
+    tdc_av_clock_init(&clk, TDC_PACING_SMOOTH);
+    /* A cold GPU and a burst behind the first keyframe must not set the
+     * catch-up interval to 30 fps or poison the long-term jitter budget. */
+    for (int i = 0; i < 120; ++i) {
+        int64_t pts = 1000000 + i * 16815;
+        uint64_t arrival = 5000000 + i * 16815 + (i == 0 ? 30000 : i == 1 ? 15000 : 0);
+        (void)tdc_av_clock_schedule_video(&clk, pts, arrival, NULL);
+        uint64_t target = tdc_av_clock_frame_ready(&clk, pts, arrival + 3000,
+                                                  i == 0 ? 42000 : 6000);
+        if (i > 0)
+            assert(clk.frame_interval_us == 16815.0);
+        if (i > 10)
+            assert(target <= arrival + 19000);
+    }
+    for (int i = 0; i < 2; ++i) {
+        (void)tdc_av_clock_schedule_video(&clk, clk.last_video_pts_us + 33630,
+                                         clk.last_video_arrival_us + 33630, NULL);
+        assert(clk.frame_interval_us == (i == 0 ? 16815.0 : 33630.0));
+    }
+    (void)tdc_av_clock_schedule_video(&clk, 0, 10000000, NULL);
+    assert(clk.lag_buckets == 0 && clk.target_playout_delay_us == TDC_PACING_SMOOTH_INIT_US);
+    (void)tdc_av_clock_schedule_video(&clk, 16667, 10016667, NULL);
+    assert(clk.frame_interval_us == 16667.0);
+}
+
 static void test_av_clock_and_timerfd(void)
 {
     TdcAvClock clk;
@@ -294,6 +322,7 @@ static void test_timing_csv_output(void)
 
 int main(void)
 {
+    test_pacing_startup();
     test_smooth_pacing_covers_processing();
     test_av_clock_and_timerfd();
     test_audio_pipe_equal_rate_swr_compensation();

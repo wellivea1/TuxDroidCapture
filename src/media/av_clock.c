@@ -82,6 +82,29 @@ static void window_min_and_p90_spread(const TdcAvClock *clk,
     *out_p90_spread = sorted[hi_idx] - lo;
 }
 
+/* Seed immediately from the stream. One missing picture must not change
+ * the catch-up rate, but a sustained frame rate change should take effect. */
+static void observe_interval(TdcAvClock *clk, int64_t dt)
+{
+    if (dt < 4000 || dt > 120000) {
+        return;
+    }
+    if (clk->recent_intervals[0] == 0) {
+        clk->recent_intervals[1] = clk->recent_intervals[2] = dt;
+    }
+    clk->recent_intervals[clk->interval_next] = dt;
+    clk->interval_next = (clk->interval_next + 1u) % 3u;
+    int64_t a = clk->recent_intervals[0];
+    int64_t b = clk->recent_intervals[1];
+    int64_t c = clk->recent_intervals[2];
+    if (a > b) {
+        int64_t tmp = a;
+        a = b;
+        b = tmp;
+    }
+    clk->frame_interval_us = (double)(c < a ? a : c > b ? b : c);
+}
+
 uint64_t tdc_av_clock_schedule_video(TdcAvClock *clk,
                                      int64_t source_pts_us,
                                      uint64_t host_arrival_us,
@@ -96,45 +119,33 @@ uint64_t tdc_av_clock_schedule_video(TdcAvClock *clk,
 
     double sample_offset = (double)host_arrival_us - (double)source_pts_us;
 
+    if (clk->video_anchored
+        && fabs(sample_offset - clk->offset_us) > (double)TDC_PACING_JUMP_RESET_US) {
+        tdc_av_clock_reset(clk);
+    }
+    insert_offset_sample(clk, sample_offset);
     if (!clk->video_anchored) {
         clk->video_anchored = true;
         clk->offset_us = sample_offset;
-        clk->last_video_pts_us = source_pts_us;
-        clk->last_video_arrival_us = host_arrival_us;
-        clk->window_count = 0u;
-        clk->window_head = 0u;
-        insert_offset_sample(clk, sample_offset);
     } else {
-        int64_t pts_dt = source_pts_us - clk->last_video_pts_us;
-        if (pts_dt >= 4000LL && pts_dt <= 120000LL) {
-            clk->frame_interval_us = 0.85 * clk->frame_interval_us + 0.15 * (double)pts_dt;
+        observe_interval(clk, source_pts_us - clk->last_video_pts_us);
+        double win_min;
+        window_min_and_p90_spread(clk, &win_min, &clk->p90_spread_us);
+
+        /* The first packets often arrive in a batch behind the keyframe.
+         * Settle quickly, then keep the presentation phase independent of
+         * changes in the estimated transit floor. */
+        double floor_err = win_min - clk->offset_us;
+        bool starting = clk->window_count <= 12u;
+        double shift = floor_err * (starting ? 0.5 : floor_err < 0.0 ? 0.06 : 0.02);
+        clk->offset_us += shift;
+        if (!starting && clk->pacing == TDC_PACING_SMOOTH) {
+            clk->target_playout_delay_us = clamp_d(clk->target_playout_delay_us - shift,
+                TDC_PACING_SMOOTH_MIN_US, TDC_PACING_SMOOTH_BURST_MAX_US);
         }
-
-        double raw_err = sample_offset - clk->offset_us;
-        if (fabs(raw_err) > (double)TDC_PACING_JUMP_RESET_US) {
-            /* Major PTS discontinuity / clock jump: re-anchor cleanly. */
-            clk->offset_us = sample_offset;
-                clk->window_count = 0u;
-            clk->window_head = 0u;
-            insert_offset_sample(clk, sample_offset);
-            clk->lag_buckets = 0u;
-            clk->lag_frames = 0u;
-        } else {
-            insert_offset_sample(clk, sample_offset);
-
-            double win_min = sample_offset;
-            double p90_spread = 0.0;
-            window_min_and_p90_spread(clk, &win_min, &p90_spread);
-
-            /* Track minimum-transit floor (never snapping aggressively on a
-             * single early burst packet, and never drifting up on a DTIM stall). */
-            double floor_err = win_min - clk->offset_us;
-            double alpha = (floor_err < 0.0) ? 0.06 : 0.02;
-            clk->offset_us += alpha * floor_err;
-        }
-        clk->last_video_pts_us = source_pts_us;
-        clk->last_video_arrival_us = host_arrival_us;
     }
+    clk->last_video_pts_us = source_pts_us;
+    clk->last_video_arrival_us = host_arrival_us;
 
     if (clk->pacing == TDC_PACING_MINIMUM) {
         clk->target_playout_delay_us = 0.0;
@@ -166,22 +177,15 @@ static double required_delay(const TdcAvClock *clk)
             second = clk->lag_peak[i];
         }
     }
-    /* One stall in the whole window is cheaper to catch up with than to add to
-     * the latency of every frame. */
-    if (worst - second > (double)TDC_PACING_OUTLIER_US) {
-        worst = second;
-    }
-    if (!isfinite(worst)) {
+    /* Cover the peak reached in at least two buckets. A single stall
+     * would otherwise inflate the delay for the entire window. */
+    if (!isfinite(second)) {
         return clk->target_playout_delay_us;
     }
-
-    double win_min = clk->offset_us;
-    double p90_spread = 0.0;
-    window_min_and_p90_spread(clk, &win_min, &p90_spread);
     /* Steadily bursty links (Wi-Fi power save, 100-300 ms) may buffer more. */
-    return clamp_d(worst - clk->offset_us + (double)TDC_PACING_MARGIN_US,
+    return clamp_d(second - clk->offset_us + (double)TDC_PACING_MARGIN_US,
                    (double)TDC_PACING_SMOOTH_MIN_US,
-                   (double)(p90_spread > 40000.0 ? TDC_PACING_SMOOTH_BURST_MAX_US
+                   (double)(clk->p90_spread_us > 40000.0 ? TDC_PACING_SMOOTH_BURST_MAX_US
                                                  : TDC_PACING_SMOOTH_MAX_US));
 }
 
@@ -195,6 +199,12 @@ uint64_t tdc_av_clock_frame_ready(TdcAvClock *clk,
         return finished_us;
     }
 
+    /* A cold GPU submission and the first packet burst are not
+     * representative of steady-state rendering or transport latency. */
+    if (clk->window_count <= 8u) {
+        double target = (double)source_pts_us + clk->offset_us + clk->target_playout_delay_us;
+        return target > (double)finished_us ? (uint64_t)llround(target) : finished_us;
+    }
     double lag = (double)finished_us - (double)source_pts_us;
     if (clk->lag_buckets == 0u || clk->lag_frames >= TDC_AV_LAG_BUCKET_FRAMES) {
         memmove(&clk->lag_peak[1], &clk->lag_peak[0],
@@ -222,7 +232,7 @@ uint64_t tdc_av_clock_frame_ready(TdcAvClock *clk,
         }
         delay = fmin(want, delay + step);
     } else {
-        delay = fmax(want, delay - 0.004 * clk->frame_interval_us);
+        delay = fmax(want, delay - 0.008 * clk->frame_interval_us);
     }
     clk->target_playout_delay_us = delay;
 

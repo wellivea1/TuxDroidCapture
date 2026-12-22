@@ -1,7 +1,7 @@
-"""Plot real, opt-in AWM numeric traces. No media, network or device fallback.
+"""Plot real, opt-in TuxDroid timing traces. No media, network or device fallback.
 
 Requires matplotlib and numpy only when rendering. Frame correlation uses both
-session and frame number. PC QPC timestamps must never be compared to Android's
+session and frame number. Host monotonic timestamps must never be compared to Android's
 absolute presentation timestamps. Source PTS intervals are comparable durations.
 """
 import argparse
@@ -21,7 +21,7 @@ def number(row, key):
     try:
         value = float(row[key])
         return value if math.isfinite(value) else math.nan
-    except (ValueError, KeyError):
+    except (TypeError, ValueError, KeyError):
         return math.nan
 
 
@@ -58,6 +58,38 @@ def interval_series(rows, field, origin, cutoff, session=True):
     return result
 
 
+def output_metrics(capture, captured, origin, cutoff):
+    """Match the picture selected by the sync queue, including any intentional delay."""
+    handoffs, packet_to_output, packet_to_publish = [], [], []
+    previous = {}
+    repeats = skipped = 0
+    for row in capture:
+        packet, published = number(row, "packet_ms"), number(row, "publish_ms")
+        if packet >= cutoff:
+            packet_to_publish.append(published - packet)
+        frame, end = number(row, "output_frame"), number(row, "output_ms")
+        if not (math.isfinite(frame) and frame > 0 and math.isfinite(end)):
+            continue
+        session = row["session"]
+        source = captured.get((session, int(frame)))
+        if source is None:
+            continue
+        arrival = number(source, "packet_ms")
+        if not cutoff <= arrival <= end:
+            continue
+        handoffs.append(row)
+        packet_to_output.append(end - arrival)
+        last = previous.get(session)
+        if last is not None:
+            repeats += int(frame == last)
+            skipped += max(0, int(frame - last) - 1)
+        previous[session] = frame
+    intervals = interval_series(handoffs, "output_ms", origin, cutoff)
+    metrics = {"packet_to_publish": stats(packet_to_publish),
+               "packet_to_output": stats(packet_to_output)}
+    return intervals, metrics, repeats, skipped
+
+
 def analyze(capture, preview, receiver=(), warmup=2, packets=None):
     if warmup < 0:
         raise ValueError("Warmup must be nonnegative")
@@ -88,6 +120,7 @@ def analyze(capture, preview, receiver=(), warmup=2, packets=None):
             continue
         packet, decode_start, decoded, published = [number(source, k) for k in
             ("packet_ms", "decode_start_ms", "decode_end_ms", "publish_ms")]
+        started = number(source, "render_start_ms") if "render_start_ms" in source else decoded
         converted = number(source, "convert_end_ms") if "convert_end_ms" in source else published
         copy_start, copy_end, present_start, submitted = [number(row, k) for k in
             ("copy_start_ms", "copy_end_ms", "present_start_ms", "present_end_ms")]
@@ -97,18 +130,21 @@ def analyze(capture, preview, receiver=(), warmup=2, packets=None):
                                               copy_start, copy_end, present_start, submitted)):
             rejected += 1
             continue
-        if not (packet <= decode_start <= decoded <= converted <= published <= submitted and
-                packet <= copy_start <= copy_end <= present_start <= submitted):
+        # GTK starts its frame clock before the texture upload callback.
+        if not (packet <= decode_start <= decoded <= started <= converted <= published
+                <= copy_start <= copy_end <= submitted and present_start <= submitted):
             rejected += 1
             continue
         joined.append({"t": (submitted - origin) / 1000, "pc_latency": submitted - packet,
-                       "decode": decoded - decode_start, "convert": converted - decoded,
+                       "decode": decoded - decode_start, "render_queue": started - decoded,
+                       "convert": converted - started,
                        "queue_wait": published - converted,
                        "preview_wait": copy_start - published, "copy": copy_end - copy_start,
                        "render": submitted - present_start,
                        "publish_to_submit": submitted - published})
-    if not joined:
-        raise ValueError("No valid frame joins after warmup; no latency result will be invented")
+    outputs, output_stats, repeats, skipped = output_metrics(capture, captured, origin, cutoff)
+    if not joined and not output_stats["packet_to_output"]["n"]:
+        raise ValueError("No correlated preview or output frames after warmup")
     packet_rows = packets if packets is not None else capture
     packet_gaps = interval_series(packet_rows, "packet_ms", origin, cutoff)
     source_gaps = [((number(r, "packet_ms") - origin) / 1000, number(r, "source_gap_ms"))
@@ -121,16 +157,19 @@ def analyze(capture, preview, receiver=(), warmup=2, packets=None):
     receiver_gaps = interval_series(receiver, "callback_ms", origin,
                                    receiver_origin + warmup * 1000, session=False)
     series = {"source_pts_interval": source_gaps, "packet_interval": packet_gaps,
-              "preview_interval": preview_gaps, "receiver_callback_interval": receiver_gaps}
+              "preview_interval": preview_gaps, "receiver_callback_interval": receiver_gaps,
+              "output_interval": outputs}
     metrics = {name: stats([v for _, v in points]) for name, points in series.items()}
-    for name in ("pc_latency", "decode", "convert", "queue_wait", "publish_to_submit", "copy", "render"):
+    metrics.update(output_stats)
+    for name in ("pc_latency", "decode", "render_queue", "convert", "queue_wait", "publish_to_submit", "copy", "render"):
         metrics[name] = stats([r[name] for r in joined])
-    summary = {"measurement": "PC packet arrival to preview Present return; not phone-to-display latency",
-               "packet_series": "all received compressed video packets" if packets is not None else "packets associated with published frames (legacy trace)",
+    summary = {"measurement": "Host packet arrival to preview presentation or virtual output handoff",
+               "packet_series": "all received compressed video packets" if packets is not None else "packets associated with published frames",
                "warmup_seconds": warmup, "joined_frames": len(joined), "invalid_joins": rejected,
                "capture_frames": len(capture), "successful_preview_submissions": len(successful),
                "unique_preview_frames": len(unique), "duplicate_preview_redraws": len(successful) - len(unique),
                "preview_frames_without_capture": sum(frame_key(r) not in captured for r in unique),
+               "output_repeats": repeats, "output_skipped_frames": skipped,
                "metrics": metrics}
     if any("queue_dropped" in r for r in capture):
         summary["queue_dropped_total"] = max(int(r["queue_dropped"]) for r in capture)
@@ -149,10 +188,10 @@ def render(joined, series, summary, out, fps, title):
                          "axes.spines.top": False, "axes.spines.right": False})
     fig, axes = plt.subplots(3, 1, figsize=(14, 10), constrained_layout=True)
     fig.suptitle(title, fontsize=16, fontweight="bold")
-    colors = {"source_pts_interval": "#a77b08", "packet_interval": "#006da8",
+    colors = {"output_interval": "#bd3e51", "source_pts_interval": "#a77b08", "packet_interval": "#006da8",
               "preview_interval": "#059874", "receiver_callback_interval": "#a055bb"}
-    labels = {"source_pts_interval": "Phone PTS intervals", "packet_interval": "PC packet arrivals",
-              "preview_interval": "Preview submissions", "receiver_callback_interval": "Virtual camera callbacks"}
+    labels = {"output_interval": "Output handoffs", "source_pts_interval": "Phone PTS intervals", "packet_interval": "PC packet arrivals",
+              "preview_interval": "Preview presentations", "receiver_callback_interval": "Virtual camera callbacks"}
     for name, points in series.items():
         if points:
             x, y = zip(*points)
@@ -162,8 +201,8 @@ def render(joined, series, summary, out, fps, title):
     axes[0].set_title("Frame cadence / jitter — long static-screen gaps remain visible", loc="left")
     axes[0].legend(ncol=3, fontsize=9)
     times = [r["t"] for r in joined]
-    axes[1].plot(times, [r["pc_latency"] for r in joined], color="#006da8", lw=1, label="Packet → preview submission")
-    axes[1].plot(times, [r["publish_to_submit"] for r in joined], color="#059874", lw=.8, label="Published frame → preview submission")
+    axes[1].plot(times, [r["pc_latency"] for r in joined], color="#006da8", lw=1, label="Packet → preview presentation")
+    axes[1].plot(times, [r["publish_to_submit"] for r in joined], color="#059874", lw=.8, label="Published frame → preview presentation")
     latency = summary["metrics"]["pc_latency"]
     for key, style in (("p50_ms", "--"), ("p95_ms", ":")):
         axes[1].axhline(latency[key], color="#70757e", linestyle=style, lw=1,
@@ -171,7 +210,7 @@ def render(joined, series, summary, out, fps, title):
     axes[1].set(ylabel="Measured PC delay (ms)", xlabel="Seconds since first PC packet")
     axes[1].set_title(f"Correlated PC pipeline — {len(joined):,} frames; excludes phone encoding and display scanout", loc="left")
     axes[1].legend(ncol=2, fontsize=9)
-    for name, label, color in (("decode", "Decoder", "#006da8"), ("convert", "GPU conversion", "#a77b08"),
+    for name, label, color in (("decode", "Decoder", "#006da8"), ("convert", "Composition and sync copies", "#a77b08"),
                                ("queue_wait", "Smoothing queue wait", "#a055bb"),
                                ("render", "Preview render + Present", "#059874")):
         axes[2].plot(times, [r[name] for r in joined], lw=.8, color=color, label=label)
@@ -188,9 +227,9 @@ def render(joined, series, summary, out, fps, title):
     values = np.asarray([r["pc_latency"] for r in joined])
     axes[0].hist(values, bins=min(60, max(10, int(math.sqrt(len(values))))), color="#006da8", alpha=.85)
     axes[0].axvline(latency["p95_ms"], color="#e08820", linestyle="--", label=f"p95 {latency['p95_ms']:.2f} ms")
-    axes[0].set(title="PC packet → preview submission", xlabel="Delay (ms)", ylabel="Frames")
+    axes[0].set(title="Host packet → preview presentation", xlabel="Delay (ms)", ylabel="Frames")
     axes[0].legend()
-    for name in ("packet_interval", "preview_interval", "receiver_callback_interval"):
+    for name in ("packet_interval", "preview_interval", "output_interval", "receiver_callback_interval"):
         points = series[name]
         if points:
             values = np.sort([v for _, v in points])
@@ -206,7 +245,7 @@ def render(joined, series, summary, out, fps, title):
     fig, axes = plt.subplots(1, 2, figsize=(12, 5), constrained_layout=True)
     fig.suptitle("Measured cadence and PC processing", fontsize=16, fontweight="bold")
     cadence = [name for name in ("source_pts_interval", "packet_interval",
-                                 "preview_interval", "receiver_callback_interval")
+                                 "preview_interval", "output_interval", "receiver_callback_interval")
                if summary["metrics"][name]["n"]]
     positions = np.arange(len(cadence))
     p95 = [summary["metrics"][name]["p95_ms"] for name in cadence]
@@ -220,10 +259,11 @@ def render(joined, series, summary, out, fps, title):
     axes[0].set_yticks(positions, [labels[name] for name in cadence])
     axes[0].invert_yaxis()
     axes[0].axvline(1000/fps, color="#50545b", ls="--", lw=1)
-    axes[0].set(title=f"Cadence: bars = p95; ticks = median\n{fps:g} FPS reference = {1000/fps:.2f} ms",
+    axes[0].set(title=f"Cadence with p95 bars and median markers\n{fps:g} FPS reference = {1000/fps:.2f} ms",
                 xlabel="Frame interval (ms)", xlim=(0, max(p95)*1.22))
     stages = [("decode", "Decode", "#006da8"),
-              ("convert", "GPU conversion", "#a77b08"),
+              ("render_queue", "Waiting for renderer", "#757575"),
+              ("convert", "Composition and sync copies", "#a77b08"),
               ("queue_wait", "Smoothing queue wait", "#a055bb"),
               ("publish_to_submit", "Published → preview", "#059874")]
     means = [summary["metrics"][name]["mean_ms"] for name, _, _ in stages]
@@ -249,7 +289,7 @@ def render(joined, series, summary, out, fps, title):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--capture", required=True, type=Path)
-    parser.add_argument("--preview", required=True, type=Path)
+    parser.add_argument("--preview", type=Path, help="Include preview metrics and charts")
     parser.add_argument("--receiver", type=Path)
     parser.add_argument("--packets", type=Path, help="All-packet trace; defaults to capture.csv.packets.csv when present")
     parser.add_argument("--out", required=True, type=Path)
@@ -260,7 +300,7 @@ def main():
     args = parser.parse_args()
     if args.fps <= 0:
         parser.error("--fps must be positive")
-    capture, preview = load(args.capture), load(args.preview)
+    capture, preview = load(args.capture), load(args.preview) if args.preview else []
     receiver = load(args.receiver) if args.receiver else []
     packet_path=args.packets or Path(str(args.capture)+".packets.csv")
     packets=load(packet_path) if packet_path.exists() else None
@@ -278,7 +318,10 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     summary["fps_reference"] = args.fps
     (args.out / "timing-summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
-    # Relative times and processing durations only; omit the raw QPC/session
+    if not joined:
+        print(json.dumps(summary, indent=2))
+        return
+    # Relative times and processing durations only; omit the raw host/session
     # identifiers from this shareable derived table.
     with (args.out / "timing-derived.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(joined[0]))
