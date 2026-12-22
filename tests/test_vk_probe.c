@@ -99,6 +99,46 @@ static void verify_gpu_4scalers_and_transforms(TdcVkRenderer *vk)
     assert(dual_prev[(27u * 96u + 12u) * 4u + 1u] > 180u);
     assert(dual_prev[(27u * 96u + 84u) * 4u + 1u] < 70u);
 
+    /* Zero-copy linear BGRA DMA-BUF preview export + SYNC_FD release path. */
+    if (tdc_vk_renderer_can_export_dmabuf(vk)) {
+        TdcVkDmaBufPreview pout;
+        memset(&pout, 0, sizeof(pout));
+        pout.dmabuf_fd = -1;
+        pout.acquire_sync_fd = -1;
+
+        TdcVkComposeRequest ex;
+        memset(&ex, 0, sizeof(ex));
+        ex.cpu_src = &src;
+        ex.comp = &dual_comp;
+        ex.primary_target = TDC_COMPOSITION_OUTPUT;
+        ex.out_width = 160u;
+        ex.out_height = 90u;
+        ex.out_nv12 = dual_nv12;
+        ex.out_nv12_cap = sizeof(dual_nv12);
+        ex.prev_width = 160u;
+        ex.prev_height = 90u;
+        ex.prev_dmabuf_out = &pout;
+        ex.prev_same_as_output = true;
+        assert(tdc_vk_renderer_compose_ex(vk, &ex));
+        assert(pout.dmabuf_fd >= 0);
+        assert(pout.width == 160u && pout.height == 90u);
+        assert(pout.stride >= 160u * 4u);
+        assert(pout.release_ctx != NULL);
+        tdc_vk_dmabuf_preview_release(pout.release_ctx);
+
+        /* Async preview-only path (no CPU readback -> SYNC_FD export!). */
+        memset(&pout, 0, sizeof(pout));
+        pout.dmabuf_fd = -1;
+        pout.acquire_sync_fd = -1;
+        ex.out_nv12 = NULL;
+        ex.out_nv12_cap = 0u;
+        assert(tdc_vk_renderer_compose_ex(vk, &ex));
+        assert(pout.dmabuf_fd >= 0);
+        assert(pout.release_ctx != NULL);
+        tdc_vk_dmabuf_preview_release(pout.release_ctx);
+        puts("Vulkan GPU zero-copy DMA-BUF preview export + SYNC_FD: OK");
+    }
+
     free(src_nv12);
     puts("Vulkan GPU 4-scaler + dual-output + rotate/mirror/Fit + NV12 pack: OK");
 }

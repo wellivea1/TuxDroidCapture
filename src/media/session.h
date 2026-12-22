@@ -39,6 +39,7 @@ typedef struct TdcMediaSessionDeps {
     const char        *adb_exe;            /* Optional ADB env override for scrcpy-tdc */
     const char        *shader_dir;         /* Optional dir containing *.spv for Vulkan GPU */
     bool               allow_vaapi;
+    bool               prefer_dmabuf_preview; /* Opt-in zero-copy Vulkan -> GTK4 DMA-BUF preview */
     uint32_t           output_width;       /* Negotiated PipeWire target W (default 1280) */
     uint32_t           output_height;      /* Negotiated PipeWire target H (default 720) */
     TdcOperationToken  session_token;      /* Active TDC_OP_SESSION token (optional in tests) */

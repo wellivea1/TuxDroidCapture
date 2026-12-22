@@ -37,7 +37,7 @@ if glslc_prog.found()
     shader_spvs += custom_target(s + '.spv',
       input: 'shaders/' + s,
       output: s + '.spv',
-      command: [glslc_prog, '@INPUT@', '-o', '@OUTPUT@'],
+      command: [glslc_prog, '-O', '@INPUT@', '-o', '@OUTPUT@'],
       build_by_default: true,
       install: true,
       install_dir: get_option('datadir') / 'tuxdroid-capture' / 'shaders',

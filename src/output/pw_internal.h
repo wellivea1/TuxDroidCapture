@@ -45,6 +45,8 @@ typedef struct TdcPwCamera {
     struct pw_stream        *stream;
     struct spa_hook          stream_listener;
     struct spa_source       *timer;
+    struct spa_source       *frame_event;
+    _Atomic bool             streaming;
 
     /* Negotiated format (updated under pw_thread_loop lock). */
     bool                     has_format;
@@ -133,6 +135,8 @@ bool tdc_pw_mic_init(struct TdcOutputManager *mgr);
 void tdc_pw_mic_destroy(struct TdcOutputManager *mgr);
 
 /* Phase 2 / media-pipeline producer APIs (Agent A internal). */
+bool tdc_outputs_camera_streaming(const TdcOutputManager *mgr);
+
 bool tdc_outputs_publish_video_frame(TdcOutputManager *mgr,
                                      const uint8_t *pixels,
                                      size_t size,

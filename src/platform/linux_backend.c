@@ -210,7 +210,7 @@ static gboolean deliver_event_on_main(gpointer data)
             }
             uint64_t now_us = tdc_clock_monotonic_ns() / 1000ULL;
             if (!steady_telemetry
-                || (now_us - b->last_telemetry_ui_wake_us) >= 250000ULL) {
+                || (now_us - b->last_telemetry_ui_wake_us) >= 500000ULL) {
                 if (steady_telemetry) {
                     b->last_telemetry_ui_wake_us = now_us;
                 }
@@ -1297,6 +1297,7 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
             .adb_exe = current_adb_exe(b),
             .shader_dir = current_shader_dir(b),
             .allow_vaapi = true,
+            .prefer_dmabuf_preview = true,
             .output_width = out_w,
             .output_height = out_h,
             .session_token = request->token,

@@ -23,10 +23,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#define TDC_DECODED_QUEUE_CAP 12u
+
 typedef struct TdcDecodedSlot {
     uint8_t           *data;
     size_t             cap;
     size_t             size;
+    void              *hw_frame; /* Owned ref via tdc_hw_frame_ref(), or NULL for CPU */
     uint32_t           width;
     uint32_t           height;
     TdcDiagVideoFormat format;
@@ -60,17 +63,20 @@ struct TdcMediaSession {
     pthread_mutex_t     clk_mu;
     TdcAvClock          av_clk;
 
-    /* 2-slot drop-oldest decoded frame handoff: reader/decoder -> render thread */
+    /* Mode-aware decoded frame ring: reader/decoder -> render/pacing thread.
+     *  - MINIMUM pacing: depth 1 (drop-oldest immediately for lowest latency).
+     *  - SMOOTH pacing:  FIFO up to TDC_DECODED_QUEUE_CAP (absorbs Wi-Fi DTIM bursts). */
     pthread_mutex_t     frame_mu;
     pthread_cond_t      frame_cond;
-    TdcDecodedSlot      slots[2];
-    int                 latest_slot;
-    int                 render_slot;
+    TdcDecodedSlot      queue[TDC_DECODED_QUEUE_CAP];
+    uint32_t            q_head;
+    uint32_t            q_count;
     uint64_t            decoded_serial;
     bool                render_stop;
 
     _Atomic uint64_t    video_epoch;
     uint64_t            video_seq;
+    uint64_t            last_publish_us;
     _Atomic uint64_t    event_seq;
 
     /* Single-owner Vulkan GPU renderer + scratch buffers (owned exclusively by render thread) */
@@ -81,6 +87,9 @@ struct TdcMediaSession {
     size_t              out_bgra_cap;
     uint8_t            *out_nv12;
     size_t              out_nv12_cap;
+    uint8_t            *fallback_nv12;
+    size_t              fallback_nv12_cap;
+    TdcDecodedSlot      work_slot;
 };
 
 static void session_emit(TdcMediaSession *s,
@@ -119,65 +128,105 @@ static void free_preview_pixels(TdcPreviewFrame *frame, void *user_data)
     free(user_data);
 }
 
+static void release_preview_dmabuf(TdcPreviewFrame *frame, void *user_data)
+{
+    (void)frame;
+    tdc_vk_dmabuf_preview_release(user_data);
+}
+
+static void clear_decoded_slot(TdcDecodedSlot *slot)
+{
+    if (slot->hw_frame != NULL) {
+        tdc_hw_frame_unref(slot->hw_frame);
+        slot->hw_frame = NULL;
+    }
+    slot->size = 0u;
+    slot->serial = 0u;
+}
+
 typedef struct DecodeCtx {
     TdcMediaSession *s;
     uint64_t         packet_arrival_us;
 } DecodeCtx;
 
-/* Runs on reader/decoder thread: deposits decoded frame into the non-busy
- * ping-pong slot so the socket reader NEVER stalls on Vulkan, PipeWire, or pacing. */
+/* Runs on reader/decoder thread: deposits decoded frame into the bounded ring
+ * so the socket reader NEVER stalls on Vulkan, PipeWire, or pacing.
+ *  - MINIMUM pacing: depth 1 (always drop older unread frame for lowest latency).
+ *  - SMOOTH pacing:  FIFO depth up to TDC_DECODED_QUEUE_CAP (absorbs Wi-Fi DTIM bursts). */
 static void on_session_decoded_frame(const TdcDecodedFrame *frame, void *userdata)
 {
     DecodeCtx *dctx = (DecodeCtx *)userdata;
     TdcMediaSession *s = dctx->s;
-    if (s->cancel_flag != 0 || frame == NULL || frame->data == NULL || frame->size == 0u) {
+    if (s->cancel_flag != 0 || frame == NULL
+        || (frame->hw_frame == NULL && (frame->data == NULL || frame->size == 0u))) {
         return;
     }
 
-    pthread_mutex_lock(&s->frame_mu);
-    int write_idx = (s->render_slot == 0) ? 1 : 0;
-    pthread_mutex_unlock(&s->frame_mu);
+    uint32_t max_q = (s->plan.start_options.pacing == TDC_PACING_MINIMUM)
+                         ? 1u
+                         : TDC_DECODED_QUEUE_CAP;
+    TdcGeneration ep = atomic_load_explicit(&s->video_epoch, memory_order_acquire);
 
-    TdcDecodedSlot *slot = &s->slots[write_idx];
-    if (slot->cap < frame->size) {
-        uint8_t *nb = (uint8_t *)realloc(slot->data, frame->size);
-        if (nb == NULL) {
-            return;
-        }
-        slot->data = nb;
-        slot->cap = frame->size;
+    pthread_mutex_lock(&s->frame_mu);
+    if (s->q_count >= max_q) {
+        /* Drop oldest unread frame to stay within latency budget. */
+        clear_decoded_slot(&s->queue[s->q_head]);
+        s->q_head = (s->q_head + 1u) % TDC_DECODED_QUEUE_CAP;
+        s->q_count--;
     }
-    memcpy(slot->data, frame->data, frame->size);
-    slot->size = frame->size;
+    uint32_t tail = (s->q_head + s->q_count) % TDC_DECODED_QUEUE_CAP;
+    TdcDecodedSlot *slot = &s->queue[tail];
+    if (slot->hw_frame != NULL) {
+        tdc_hw_frame_unref(slot->hw_frame);
+        slot->hw_frame = NULL;
+    }
+
+    if (frame->hw_frame != NULL) {
+        slot->hw_frame = tdc_hw_frame_ref(frame->hw_frame);
+        slot->size = 0u;
+    } else {
+        if (slot->cap < frame->size) {
+            uint8_t *nb = (uint8_t *)realloc(slot->data, frame->size);
+            if (nb == NULL) {
+                pthread_mutex_unlock(&s->frame_mu);
+                return;
+            }
+            slot->data = nb;
+            slot->cap = frame->size;
+        }
+        memcpy(slot->data, frame->data, frame->size);
+        slot->size = frame->size;
+    }
+
     slot->width = frame->width;
     slot->height = frame->height;
     slot->format = frame->format;
     slot->pts_us = frame->pts_us;
     slot->arrival_us = dctx->packet_arrival_us;
-    slot->video_epoch = atomic_load_explicit(&s->video_epoch, memory_order_acquire);
+    slot->video_epoch = ep;
     slot->keyframe = frame->keyframe;
-
-    pthread_mutex_lock(&s->frame_mu);
     s->decoded_serial++;
     slot->serial = s->decoded_serial;
-    s->latest_slot = write_idx;
+    s->q_count++;
     pthread_cond_signal(&s->frame_cond);
     pthread_mutex_unlock(&s->frame_mu);
 }
 
 static void render_decoded_slot(TdcMediaSession *s,
-                                const TdcDecodedSlot *slot,
-                                uint64_t claimed_serial)
+                                TdcDecodedSlot *slot,
+                                uint32_t queued_behind)
 {
     /* 1. Compute target presentation timestamp from true packet arrival time,
      * but run GPU composition BEFORE any smooth-pacing wait so GPU time is
      * absorbed into the cushion and frames publish on-schedule without drops. */
     bool late = false;
+    double frame_dt_us = 33333.3;
     pthread_mutex_lock(&s->clk_mu);
     uint64_t target_us = tdc_av_clock_schedule_video(&s->av_clk,
                                                      slot->pts_us,
                                                      slot->arrival_us,
                                                      &late);
+    frame_dt_us = s->av_clk.frame_interval_us;
     pthread_mutex_unlock(&s->clk_mu);
 
     if (s->cancel_flag != 0) {
@@ -199,8 +248,11 @@ static void render_decoded_slot(TdcMediaSession *s,
 
     uint32_t out_w = (s->deps.output_width >= 16u) ? (s->deps.output_width & ~1u) : 1280u;
     uint32_t out_h = (s->deps.output_height >= 16u) ? (s->deps.output_height & ~1u) : 720u;
+    bool need_nv12 = (s->deps.v4l2_sink != NULL)
+                     || (s->deps.outputs != NULL
+                         && (tdc_outputs_camera_streaming(s->deps.outputs) || s->video_seq == 0u));
     size_t nv12_bytes = tdc_slate_buffer_size(out_w, out_h, TDC_SLATE_FMT_NV12);
-    if (s->out_nv12_cap < nv12_bytes) {
+    if (need_nv12 && s->out_nv12_cap < nv12_bytes) {
         uint8_t *nb = (uint8_t *)realloc(s->out_nv12, nv12_bytes);
         if (nb == NULL) {
             return;
@@ -220,53 +272,183 @@ static void render_decoded_slot(TdcMediaSession *s,
         if (ph > out_h) ph = out_h;
     }
 
-    size_t pbytes = want_preview ? ((size_t)pw * (size_t)ph * 4u) : 0u;
-    uint8_t *ppix = (want_preview && pbytes > 0u) ? (uint8_t *)malloc(pbytes) : NULL;
+    bool vk_ready = (s->vk_renderer != NULL && tdc_vk_renderer_shaders_ready(s->vk_renderer));
+    bool try_dmabuf_prev = (want_preview && s->deps.prefer_dmabuf_preview
+                            && vk_ready && tdc_vk_renderer_can_export_dmabuf(s->vk_renderer));
 
-    TdcCpuSourceFrame src = {
-        .width = slot->width,
-        .height = slot->height,
-        .format = slot->format,
-        .data = slot->data,
-        .size = slot->size,
-    };
+    TdcVkDmaBufPreview prev_dma;
+    memset(&prev_dma, 0, sizeof(prev_dma));
+    prev_dma.dmabuf_fd = -1;
+    prev_dma.acquire_sync_fd = -1;
+
+    uint8_t *ppix = NULL;
+    size_t pbytes = want_preview ? ((size_t)pw * (size_t)ph * 4u) : 0u;
 
     s->video_seq++;
 
-    /* 3. Single-submission Vulkan GPU compose (1 upload, 1 color pass, cached readback,
-     * zero per-frame VRAM reallocation). Falls back to CPU cleanly if unavailable. */
     bool out_ok = false;
     bool prev_ok = false;
-    if (s->vk_renderer != NULL && tdc_vk_renderer_shaders_ready(s->vk_renderer)) {
-        if (ppix != NULL && same_scaler) {
-            out_ok = tdc_vk_renderer_compose(s->vk_renderer, &src, &comp,
-                                             TDC_COMPOSITION_OUTPUT,
-                                             out_w, out_h,
-                                             ppix, pbytes,
-                                             s->out_nv12, s->out_nv12_cap);
-            prev_ok = out_ok;
-        } else if (ppix != NULL) {
-            out_ok = tdc_vk_renderer_compose_dual(s->vk_renderer, &src, &comp,
-                                                  out_w, out_h,
-                                                  NULL, 0u,
-                                                  s->out_nv12, s->out_nv12_cap,
-                                                  pw, ph,
-                                                  ppix, pbytes);
-            prev_ok = out_ok;
-        } else {
-            out_ok = tdc_vk_renderer_compose(s->vk_renderer, &src, &comp,
-                                             TDC_COMPOSITION_OUTPUT,
-                                             out_w, out_h,
-                                             NULL, 0u,
-                                             s->out_nv12, s->out_nv12_cap);
+    bool prev_is_dmabuf = false;
+
+    /* 3a. Zero-copy Vulkan GPU path: VA-API DRM_PRIME import + linear BGRA DMA-BUF export! */
+    if (vk_ready) {
+        TdcVkDmaBufInput dma_in;
+        bool have_dma_in = false;
+        if (slot->hw_frame != NULL && tdc_vk_renderer_can_import_dmabuf(s->vk_renderer)) {
+            TdcHwDmaBufPlanes pl;
+            if (tdc_hw_frame_get_dmabuf(slot->hw_frame, &pl)) {
+                memset(&dma_in, 0, sizeof(dma_in));
+                dma_in.width = pl.width;
+                dma_in.height = pl.height;
+                dma_in.plane_count = pl.plane_count;
+                for (uint32_t i = 0u; i < 2u; ++i) {
+                    dma_in.fds[i] = pl.fds[i];
+                    dma_in.offsets[i] = pl.offsets[i];
+                    dma_in.pitches[i] = pl.pitches[i];
+                    dma_in.modifiers[i] = pl.modifiers[i];
+                    dma_in.obj_sizes[i] = pl.obj_sizes[i];
+                    dma_in.obj_indices[i] = pl.obj_indices[i];
+                }
+                have_dma_in = true;
+            }
         }
-        if (out_ok) {
-            s->render_path = TDC_DIAG_RENDER_VULKAN;
+
+        TdcCpuSourceFrame cpu_src = {
+            .width = slot->width,
+            .height = slot->height,
+            .format = slot->format,
+            .data = slot->data,
+            .size = slot->size,
+        };
+        if (!have_dma_in && slot->hw_frame != NULL) {
+            size_t fb_sz = 0u;
+            if (tdc_hw_frame_transfer_cpu_nv12(slot->hw_frame,
+                                               &s->fallback_nv12,
+                                               &s->fallback_nv12_cap,
+                                               &fb_sz)) {
+                cpu_src.format = TDC_DIAG_VIDEO_NV12;
+                cpu_src.data = s->fallback_nv12;
+                cpu_src.size = fb_sz;
+            }
+        }
+
+        if (try_dmabuf_prev && (have_dma_in || cpu_src.data != NULL)) {
+            TdcVkComposeRequest vreq;
+            memset(&vreq, 0, sizeof(vreq));
+            if (have_dma_in) {
+                vreq.dmabuf_src = &dma_in;
+                vreq.hw_release_fn = tdc_hw_frame_unref;
+                vreq.hw_release_ud = tdc_hw_frame_ref(slot->hw_frame);
+            } else {
+                vreq.cpu_src = &cpu_src;
+            }
+            vreq.comp = &comp;
+            vreq.primary_target = TDC_COMPOSITION_OUTPUT;
+            vreq.out_width = out_w;
+            vreq.out_height = out_h;
+            vreq.out_nv12 = need_nv12 ? s->out_nv12 : NULL;
+            vreq.out_nv12_cap = need_nv12 ? s->out_nv12_cap : 0u;
+            vreq.prev_width = pw;
+            vreq.prev_height = ph;
+            vreq.prev_dmabuf_out = &prev_dma;
+            vreq.prev_same_as_output = (same_scaler && pw == out_w && ph == out_h);
+
+            if (tdc_vk_renderer_compose_ex(s->vk_renderer, &vreq)) {
+                out_ok = true;
+                prev_ok = true;
+                prev_is_dmabuf = true;
+                s->render_path = TDC_DIAG_RENDER_VULKAN;
+            } else if (vreq.hw_release_ud != NULL) {
+                tdc_hw_frame_unref(vreq.hw_release_ud);
+            }
+        }
+
+        /* Fallback to Vulkan + CPU BGRA preview (e.g. non-DMA-BUF tests or all export slots busy). */
+        if (!out_ok && (have_dma_in || cpu_src.data != NULL)) {
+            if (want_preview && pbytes > 0u) {
+                ppix = (uint8_t *)malloc(pbytes);
+            }
+            TdcVkComposeRequest vreq;
+            memset(&vreq, 0, sizeof(vreq));
+            if (have_dma_in) {
+                vreq.dmabuf_src = &dma_in;
+                vreq.hw_release_fn = tdc_hw_frame_unref;
+                vreq.hw_release_ud = tdc_hw_frame_ref(slot->hw_frame);
+            } else {
+                vreq.cpu_src = &cpu_src;
+            }
+            vreq.comp = &comp;
+            vreq.primary_target = TDC_COMPOSITION_OUTPUT;
+            vreq.out_width = out_w;
+            vreq.out_height = out_h;
+            vreq.out_nv12 = need_nv12 ? s->out_nv12 : NULL;
+            vreq.out_nv12_cap = need_nv12 ? s->out_nv12_cap : 0u;
+            if (ppix != NULL && same_scaler && pw == out_w && ph == out_h) {
+                vreq.out_bgra = ppix;
+                vreq.out_bgra_cap = pbytes;
+            } else if (ppix != NULL) {
+                vreq.prev_width = pw;
+                vreq.prev_height = ph;
+                vreq.prev_bgra = ppix;
+                vreq.prev_bgra_cap = pbytes;
+            }
+            if (tdc_vk_renderer_compose_ex(s->vk_renderer, &vreq)) {
+                out_ok = true;
+                prev_ok = (ppix != NULL);
+                s->render_path = TDC_DIAG_RENDER_VULKAN;
+            } else {
+                if (vreq.hw_release_ud != NULL) {
+                    tdc_hw_frame_unref(vreq.hw_release_ud);
+                }
+                /* If DMA-BUF import failed on this modifier, retry CPU upload once! */
+                if (have_dma_in && slot->hw_frame != NULL) {
+                    size_t fb_sz = 0u;
+                    if (tdc_hw_frame_transfer_cpu_nv12(slot->hw_frame,
+                                                       &s->fallback_nv12,
+                                                       &s->fallback_nv12_cap,
+                                                       &fb_sz)) {
+                        cpu_src.format = TDC_DIAG_VIDEO_NV12;
+                        cpu_src.data = s->fallback_nv12;
+                        cpu_src.size = fb_sz;
+                        vreq.dmabuf_src = NULL;
+                        vreq.hw_release_fn = NULL;
+                        vreq.hw_release_ud = NULL;
+                        vreq.cpu_src = &cpu_src;
+                        if (tdc_vk_renderer_compose_ex(s->vk_renderer, &vreq)) {
+                            out_ok = true;
+                            prev_ok = (ppix != NULL);
+                            s->render_path = TDC_DIAG_RENDER_VULKAN;
+                        }
+                    }
+                }
+            }
         }
     }
 
+    /* 3b. Deterministic CPU reference fallback when Vulkan is unavailable. */
     if (!out_ok) {
         s->render_path = TDC_DIAG_RENDER_CPU;
+        TdcCpuSourceFrame src = {
+            .width = slot->width,
+            .height = slot->height,
+            .format = slot->format,
+            .data = slot->data,
+            .size = slot->size,
+        };
+        if (src.data == NULL && slot->hw_frame != NULL) {
+            size_t fb_sz = 0u;
+            if (tdc_hw_frame_transfer_cpu_nv12(slot->hw_frame,
+                                               &s->fallback_nv12,
+                                               &s->fallback_nv12_cap,
+                                               &fb_sz)) {
+                src.format = TDC_DIAG_VIDEO_NV12;
+                src.data = s->fallback_nv12;
+                src.size = fb_sz;
+            }
+        }
+        if (want_preview && ppix == NULL && pbytes > 0u) {
+            ppix = (uint8_t *)malloc(pbytes);
+        }
         size_t bgra_bytes = (size_t)out_w * (size_t)out_h * 4u;
         if (s->out_bgra_cap < bgra_bytes) {
             uint8_t *nb = (uint8_t *)realloc(s->out_bgra, bgra_bytes);
@@ -275,10 +457,15 @@ static void render_decoded_slot(TdcMediaSession *s,
                 s->out_bgra_cap = bgra_bytes;
             }
         }
-        if (s->out_bgra != NULL && s->out_bgra_cap >= bgra_bytes) {
-            out_ok = tdc_cpu_compose_output(&src, &comp, out_w, out_h, TDC_SLATE_FMT_NV12,
-                                            s->out_bgra, s->out_bgra_cap,
-                                            s->out_nv12, s->out_nv12_cap);
+        if (src.data != NULL && s->out_bgra != NULL && s->out_bgra_cap >= bgra_bytes) {
+            if (need_nv12) {
+                out_ok = tdc_cpu_compose_output(&src, &comp, out_w, out_h, TDC_SLATE_FMT_NV12,
+                                                s->out_bgra, s->out_bgra_cap,
+                                                s->out_nv12, s->out_nv12_cap);
+            } else {
+                out_ok = tdc_cpu_compose_bgra(&src, &comp, TDC_COMPOSITION_OUTPUT,
+                                              out_w, out_h, s->out_bgra, s->out_bgra_cap);
+            }
             if (out_ok && ppix != NULL) {
                 if (same_scaler && pw == out_w && ph == out_h) {
                     memcpy(ppix, s->out_bgra, pbytes);
@@ -291,33 +478,58 @@ static void render_decoded_slot(TdcMediaSession *s,
         }
     }
 
-    /* 3b. Pace publication (only the remaining slack after GPU compose, and
-     * never stall if a newer decoded frame is already waiting). */
-    uint64_t post_render_us = tdc_clock_monotonic_ns() / 1000ULL;
-    if (target_us > post_render_us + 500ULL && s->cancel_flag == 0) {
-        uint64_t capped_us = (target_us > post_render_us + 35000ULL)
-                                 ? (post_render_us + 35000ULL)
-                                 : target_us;
-        struct timespec abs_ts;
-        abs_ts.tv_sec = (time_t)(capped_us / 1000000ULL);
-        abs_ts.tv_nsec = (long)((capped_us % 1000000ULL) * 1000ULL);
+    /* 3c. Smooth cadence pacing (only remaining slack after GPU work).
+     * Never wake early just because more burst frames arrived: draining burst
+     * frames at steady source PTS intervals is what eliminates Wi-Fi stutter! */
+    if (s->plan.start_options.pacing == TDC_PACING_SMOOTH && s->cancel_flag == 0) {
+        uint64_t post_render_us = tdc_clock_monotonic_ns() / 1000ULL;
+        uint64_t pace_us = target_us;
 
-        pthread_mutex_lock(&s->frame_mu);
-        while (!s->render_stop && s->cancel_flag == 0
-               && s->decoded_serial == claimed_serial) {
-            int rc = pthread_cond_timedwait(&s->frame_cond, &s->frame_mu, &abs_ts);
-            if (rc == ETIMEDOUT) {
-                break;
+        /* When draining a burst before av_clock's cushion finishes ramping up,
+         * enforce smooth catchup spacing (~85% of source interval) rather than
+         * dumping frames back-to-back in 2 ms! */
+        if (s->last_publish_us != 0u && queued_behind > 0u) {
+            uint64_t min_step = (uint64_t)(frame_dt_us * ((queued_behind >= 8u) ? 0.78 : 0.88));
+            uint64_t max_step = (uint64_t)(frame_dt_us * 1.15);
+            if (pace_us < s->last_publish_us + min_step) {
+                pace_us = s->last_publish_us + min_step;
+            } else if (queued_behind >= 9u && pace_us > s->last_publish_us + max_step) {
+                pace_us = s->last_publish_us + max_step;
             }
         }
-        pthread_mutex_unlock(&s->frame_mu);
+
+        if (pace_us > post_render_us + 400ULL) {
+            uint64_t max_wait = (uint64_t)fmax(frame_dt_us * 1.5, 50000.0);
+            uint64_t capped_us = (pace_us > post_render_us + max_wait)
+                                     ? (post_render_us + max_wait)
+                                     : pace_us;
+            struct timespec abs_ts;
+            abs_ts.tv_sec = (time_t)(capped_us / 1000000ULL);
+            abs_ts.tv_nsec = (long)((capped_us % 1000000ULL) * 1000ULL);
+
+            pthread_mutex_lock(&s->frame_mu);
+            while (!s->render_stop && s->cancel_flag == 0) {
+                int rc = pthread_cond_timedwait(&s->frame_cond, &s->frame_mu, &abs_ts);
+                if (rc == ETIMEDOUT) {
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&s->frame_mu);
+        }
     }
+
     if (s->cancel_flag != 0) {
+        if (prev_is_dmabuf && prev_dma.release_ctx != NULL) {
+            tdc_vk_dmabuf_preview_release(prev_dma.release_ctx);
+        }
         free(ppix);
         return;
     }
 
-    if (out_ok) {
+    uint64_t pub_us = tdc_clock_monotonic_ns() / 1000ULL;
+    s->last_publish_us = pub_us;
+
+    if (out_ok && need_nv12) {
         if (s->deps.outputs != NULL) {
             tdc_outputs_set_video_gate(s->deps.outputs,
                                        s->plan.token.session_gen,
@@ -338,8 +550,42 @@ static void render_decoded_slot(TdcMediaSession *s,
         }
     }
 
-    /* 4. Publish BGRA preview frame directly (GTK4 wraps buffer zero-copy). */
-    if (prev_ok && ppix != NULL) {
+    /* 4. Publish preview frame (zero-copy DMA-BUF or zero-copy CPU BGRA). */
+    if (prev_ok && prev_is_dmabuf && prev_dma.release_ctx != NULL) {
+        TdcPreviewFrameDesc desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.kind = TDC_PREVIEW_KIND_DMABUF;
+        desc.path = TDC_DIAG_PREVIEW_DMABUF;
+        desc.token.session_gen = s->plan.token.session_gen;
+        desc.token.video_epoch = slot->video_epoch;
+        desc.token.composition_rev = comp.composition_rev;
+        desc.token.preview_vis_gen = prev_vis_gen;
+        desc.frame_sequence = s->video_seq;
+        desc.size.width = prev_dma.width;
+        desc.size.height = prev_dma.height;
+        desc.ready_at_us = pub_us;
+        desc.payload.dmabuf.drm_fourcc = prev_dma.drm_fourcc;
+        desc.payload.dmabuf.drm_modifier = prev_dma.drm_modifier;
+        desc.payload.dmabuf.plane_count = 1u;
+        desc.payload.dmabuf.planes[0].fd = prev_dma.dmabuf_fd;
+        desc.payload.dmabuf.planes[0].offset = prev_dma.offset;
+        desc.payload.dmabuf.planes[0].stride = prev_dma.stride;
+        for (uint32_t i = 1u; i < TDC_PREVIEW_MAX_PLANES; ++i) {
+            desc.payload.dmabuf.planes[i].fd = -1;
+        }
+        desc.payload.dmabuf.acquire_sync_fd = prev_dma.acquire_sync_fd;
+
+        TdcPreviewFrame *pf = tdc_preview_frame_create(&desc, release_preview_dmabuf,
+                                                       prev_dma.release_ctx);
+        if (pf != NULL) {
+            (void)tdc_preview_mailbox_publish(s->deps.preview_mailbox, pf);
+            tdc_preview_frame_unref(pf);
+            prev_dma.release_ctx = NULL;
+        } else {
+            tdc_vk_dmabuf_preview_release(prev_dma.release_ctx);
+            prev_dma.release_ctx = NULL;
+        }
+    } else if (prev_ok && ppix != NULL) {
         TdcPreviewFrameDesc desc;
         memset(&desc, 0, sizeof(desc));
         desc.kind = TDC_PREVIEW_KIND_CPU_BGRA;
@@ -351,7 +597,7 @@ static void render_decoded_slot(TdcMediaSession *s,
         desc.frame_sequence = s->video_seq;
         desc.size.width = pw;
         desc.size.height = ph;
-        desc.ready_at_us = tdc_clock_monotonic_ns() / 1000ULL;
+        desc.ready_at_us = pub_us;
         desc.payload.cpu.pixels = ppix;
         desc.payload.cpu.stride = pw * 4u;
         desc.payload.cpu.bytes = pbytes;
@@ -393,32 +639,30 @@ static void *render_thread_main(void *arg)
         }
     }
 
-    uint64_t last_rendered_serial = 0u;
     for (;;) {
         pthread_mutex_lock(&s->frame_mu);
-        while (!s->render_stop && s->cancel_flag == 0
-               && (s->latest_slot < 0
-                   || s->slots[s->latest_slot].serial == last_rendered_serial)) {
+        while (!s->render_stop && s->cancel_flag == 0 && s->q_count == 0u) {
             pthread_cond_wait(&s->frame_cond, &s->frame_mu);
         }
-        if (s->cancel_flag != 0
-            || (s->render_stop
-                && (s->latest_slot < 0
-                    || s->slots[s->latest_slot].serial == last_rendered_serial))) {
+        if (s->cancel_flag != 0 || (s->render_stop && s->q_count == 0u)) {
             pthread_mutex_unlock(&s->frame_mu);
             break;
         }
-        int idx = s->latest_slot;
-        s->render_slot = idx;
-        uint64_t claimed_serial = s->slots[idx].serial;
+
+        /* Pop FIFO head into work_slot by swapping buffers (O(1), zero pixel copy!). */
+        TdcDecodedSlot *head = &s->queue[s->q_head];
+        TdcDecodedSlot tmp = s->work_slot;
+        s->work_slot = *head;
+        *head = tmp;
+        clear_decoded_slot(head);
+
+        s->q_head = (s->q_head + 1u) % TDC_DECODED_QUEUE_CAP;
+        s->q_count--;
+        uint32_t behind = s->q_count;
         pthread_mutex_unlock(&s->frame_mu);
 
-        render_decoded_slot(s, &s->slots[idx], claimed_serial);
-        last_rendered_serial = claimed_serial;
-
-        pthread_mutex_lock(&s->frame_mu);
-        s->render_slot = -1;
-        pthread_mutex_unlock(&s->frame_mu);
+        render_decoded_slot(s, &s->work_slot, behind);
+        clear_decoded_slot(&s->work_slot);
     }
 
     if (s->vk_renderer != NULL) {
@@ -529,6 +773,7 @@ static void *session_thread_main(void *arg)
                 TdcDecoderConfig dcfg = {
                     .codec = (TdcWireCodec)hdr.codec,
                     .allow_vaapi = s->deps.allow_vaapi,
+                    .prefer_dmabuf = s->deps.allow_vaapi && (s->shader_dir_copy[0] != '\0'),
                     .vaapi_device = NULL,
                 };
                 vdec = tdc_video_decoder_create(&dcfg);
@@ -694,8 +939,8 @@ TdcMediaSession *tdc_media_session_start_fd(const TdcLaunchPlan *plan,
         (void)snprintf(s->shader_dir_copy, sizeof(s->shader_dir_copy), "%s", deps->shader_dir);
     }
     s->export_fd = export_fd;
-    s->latest_slot = -1;
-    s->render_slot = -1;
+    s->q_head = 0u;
+    s->q_count = 0u;
     atomic_init(&s->video_epoch, UINT64_C(1));
     atomic_init(&s->event_seq, UINT64_C(0));
     if (initial_comp != NULL) {
@@ -860,9 +1105,14 @@ void tdc_media_session_stop_and_destroy(TdcMediaSession *session)
     pthread_mutex_destroy(&session->frame_mu);
     pthread_mutex_destroy(&session->clk_mu);
     pthread_mutex_destroy(&session->live_mu);
-    free(session->slots[0].data);
-    free(session->slots[1].data);
+    for (uint32_t i = 0u; i < TDC_DECODED_QUEUE_CAP; ++i) {
+        clear_decoded_slot(&session->queue[i]);
+        free(session->queue[i].data);
+    }
+    clear_decoded_slot(&session->work_slot);
+    free(session->work_slot.data);
     free(session->out_bgra);
     free(session->out_nv12);
+    free(session->fallback_nv12);
     free(session);
 }

@@ -194,6 +194,14 @@ void tdc_outputs_set_muted(TdcOutputManager *mgr, bool muted)
     tdc_audio_ring_set_muted(&mgr->mic.ring, muted);
 }
 
+bool tdc_outputs_camera_streaming(const TdcOutputManager *mgr)
+{
+    if (mgr == NULL) {
+        return false;
+    }
+    return atomic_load_explicit(&mgr->camera.streaming, memory_order_acquire);
+}
+
 bool tdc_outputs_publish_video_frame(TdcOutputManager *mgr,
                                      const uint8_t *pixels,
                                      size_t size,
@@ -240,6 +248,10 @@ bool tdc_outputs_publish_video_frame(TdcOutputManager *mgr,
     slot->sequence = sequence;
 
     atomic_store_explicit(&cam->published_slot, pick, memory_order_release);
+    if (atomic_load_explicit(&cam->streaming, memory_order_acquire)
+        && cam->frame_event != NULL && mgr->loop != NULL) {
+        (void)pw_loop_signal_event(pw_thread_loop_get_loop(mgr->loop), cam->frame_event);
+    }
     return true;
 }
 

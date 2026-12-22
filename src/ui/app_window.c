@@ -1966,12 +1966,12 @@ static gboolean process_notifications(gpointer user_data)
     }
 
     if (!stopped && !app->closing) {
-        if (state) {
-            tdc_ui_refresh_all(app);
-        }
-
         if (preview) {
             tdc_ui_preview_widget_notify_ready(app);
+        }
+
+        if (state) {
+            tdc_ui_refresh_all(app);
         }
     }
 
@@ -1997,12 +1997,17 @@ static void queue_notification(TdcUiApp *app, bool state, bool preview)
         if (shell->notification_source == NULL) {
             GSource *source = g_idle_source_new();
 
-            g_source_set_priority(source, G_PRIORITY_DEFAULT_IDLE);
+            g_source_set_priority(source,
+                                  preview ? G_PRIORITY_HIGH_IDLE
+                                          : G_PRIORITY_DEFAULT_IDLE);
             g_source_set_callback(source, process_notifications,
                                   app, NULL);
 
             shell->notification_source = source;
             g_source_attach(source, shell->context);
+        } else if (preview) {
+            g_source_set_priority(shell->notification_source,
+                                  G_PRIORITY_HIGH_IDLE);
         }
     }
 

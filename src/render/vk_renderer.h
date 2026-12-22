@@ -89,4 +89,63 @@ bool tdc_vk_renderer_compose_dual(TdcVkRenderer *vk,
                                   uint8_t *prev_bgra,
                                   size_t prev_bgra_cap);
 
+/* Zero-copy DMA-BUF input (VA-API -> DRM_PRIME -> Vulkan) & preview export
+ * (Vulkan -> linear BGRA DMA-BUF + explicit SYNC_FD -> GTK4). */
+typedef void (*TdcVkHwReleaseFn)(void *user_data);
+
+typedef struct TdcVkDmaBufInput {
+    uint32_t width;
+    uint32_t height;
+    uint32_t plane_count; /* 2 for NV12 (Y + UV) */
+    int      fds[2];
+    uint32_t offsets[2];
+    uint32_t pitches[2];
+    uint64_t modifiers[2];
+    uint64_t obj_sizes[2];
+    uint32_t obj_indices[2];
+} TdcVkDmaBufInput;
+
+typedef struct TdcVkDmaBufPreview {
+    uint32_t width;
+    uint32_t height;
+    uint32_t drm_fourcc;
+    uint64_t drm_modifier;
+    int      dmabuf_fd;       /* Owned by release_ctx; valid until tdc_vk_dmabuf_preview_release */
+    uint32_t offset;
+    uint32_t stride;
+    int      acquire_sync_fd; /* >= 0 for async GPU fence, or -1 if GPU work already complete */
+    void    *release_ctx;     /* Pass to tdc_vk_dmabuf_preview_release() when done */
+} TdcVkDmaBufPreview;
+
+typedef struct TdcVkComposeRequest {
+    const TdcCpuSourceFrame *cpu_src;
+    const TdcVkDmaBufInput  *dmabuf_src;
+    /* Optional ownership handoff for dmabuf_src backing frame across async GPU submission:
+     * invoked automatically when GPU finishes (only if tdc_vk_renderer_compose_ex returns true). */
+    TdcVkHwReleaseFn         hw_release_fn;
+    void                    *hw_release_ud;
+
+    const TdcComposition    *comp;
+    TdcCompositionTarget     primary_target;
+
+    uint32_t                 out_width;
+    uint32_t                 out_height;
+    uint8_t                 *out_bgra;
+    size_t                   out_bgra_cap;
+    uint8_t                 *out_nv12;
+    size_t                   out_nv12_cap;
+
+    uint32_t                 prev_width;
+    uint32_t                 prev_height;
+    uint8_t                 *prev_bgra;
+    size_t                   prev_bgra_cap;
+    TdcVkDmaBufPreview      *prev_dmabuf_out;
+    bool                     prev_same_as_output;
+} TdcVkComposeRequest;
+
+bool tdc_vk_renderer_can_import_dmabuf(const TdcVkRenderer *vk);
+bool tdc_vk_renderer_can_export_dmabuf(const TdcVkRenderer *vk);
+void tdc_vk_dmabuf_preview_release(void *release_ctx);
+bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *req);
+
 #endif /* TDC_VK_RENDERER_H */

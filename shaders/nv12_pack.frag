@@ -1,8 +1,8 @@
 #version 450
 
 /* BT.709 limited-range RGBA -> NV12 plane packing (Y pass or UV pass).
- * mode == 0: Y plane (R8_UNORM, W x H)
- * mode == 1: UV plane (R8G8_UNORM, W/2 x H/2) */
+ * mode == 0: Y plane (R8_UNORM, W x H), exact FP32 FMA dot product
+ * mode == 1: UV plane (R8G8_UNORM, W/2 x H/2), single hardware bilinear 2x2 box tap */
 
 layout(push_constant) uniform Params {
     vec4 axis;   /* x: 0 for Y pass, 1 for UV pass */
@@ -16,29 +16,14 @@ layout(location = 0) out vec4 frag_color;
 
 void main() {
     if (pc.axis.x < 0.5) {
-        ivec2 at = ivec2(gl_FragCoord.xy);
-        vec4 px = texelFetch(rgba_src, at, 0);
-        int r = int(round(px.r * 255.0));
-        int g = int(round(px.g * 255.0));
-        int b = int(round(px.b * 255.0));
-        int y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-        frag_color = vec4(clamp(float(y) / 255.0, 0.0, 1.0), 0.0, 0.0, 1.0);
+        vec3 rgb = texelFetch(rgba_src, ivec2(gl_FragCoord.xy), 0).rgb;
+        float y = dot(rgb, vec3(47.0 / 256.0, 157.0 / 256.0, 16.0 / 256.0)) + (16.0 / 255.0);
+        frag_color = vec4(clamp(y, 0.0, 1.0), 0.0, 0.0, 1.0);
     } else {
-        ivec2 base = ivec2(gl_FragCoord.xy) * 2;
-        vec4 p00 = texelFetch(rgba_src, base, 0);
-        vec4 p01 = texelFetch(rgba_src, base + ivec2(1, 0), 0);
-        vec4 p10 = texelFetch(rgba_src, base + ivec2(0, 1), 0);
-        vec4 p11 = texelFetch(rgba_src, base + ivec2(1, 1), 0);
-        int r = (int(round(p00.r * 255.0)) + int(round(p01.r * 255.0))
-               + int(round(p10.r * 255.0)) + int(round(p11.r * 255.0))) >> 2;
-        int g = (int(round(p00.g * 255.0)) + int(round(p01.g * 255.0))
-               + int(round(p10.g * 255.0)) + int(round(p11.g * 255.0))) >> 2;
-        int b = (int(round(p00.b * 255.0)) + int(round(p01.b * 255.0))
-               + int(round(p10.b * 255.0)) + int(round(p11.b * 255.0))) >> 2;
-        int u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
-        int v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-        frag_color = vec4(clamp(float(u) / 255.0, 0.0, 1.0),
-                          clamp(float(v) / 255.0, 0.0, 1.0),
-                          0.0, 1.0);
+        vec2 uv = (gl_FragCoord.xy * 2.0) / vec2(textureSize(rgba_src, 0));
+        vec3 rgb = textureLod(rgba_src, uv, 0.0).rgb;
+        float u = dot(rgb, vec3(-26.0 / 256.0, -87.0 / 256.0, 112.0 / 256.0)) + (128.0 / 255.0);
+        float v = dot(rgb, vec3(112.0 / 256.0, -102.0 / 256.0, -10.0 / 256.0)) + (128.0 / 255.0);
+        frag_color = vec4(clamp(u, 0.0, 1.0), clamp(v, 0.0, 1.0), 0.0, 1.0);
     }
 }

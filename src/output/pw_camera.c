@@ -30,7 +30,7 @@ static void camera_emit_state(TdcPwCamera *cam, TdcError err)
     tdc_pw_emit_node_event(cam->mgr, &rep);
 }
 
-static void camera_update_timer(TdcPwCamera *cam, bool enable)
+static void camera_update_timer_delay(TdcPwCamera *cam, bool enable, uint64_t initial_delay_ns)
 {
     if (cam->timer == NULL || cam->mgr == NULL || cam->mgr->loop == NULL) {
         return;
@@ -48,11 +48,34 @@ static void camera_update_timer(TdcPwCamera *cam, bool enable)
         if (period_ns < 4000000ULL) {
             period_ns = 4000000ULL; /* cap at 250 Hz safety */
         }
-        value.tv_sec = (time_t)(period_ns / 1000000000ULL);
-        value.tv_nsec = (long)(period_ns % 1000000000ULL);
-        interval = value;
+        uint64_t first_ns = (initial_delay_ns > period_ns) ? initial_delay_ns : period_ns;
+        value.tv_sec = (time_t)(first_ns / 1000000000ULL);
+        value.tv_nsec = (long)(first_ns % 1000000000ULL);
+        interval.tv_sec = (time_t)(period_ns / 1000000000ULL);
+        interval.tv_nsec = (long)(period_ns % 1000000000ULL);
     }
     pw_loop_update_timer(l, cam->timer, &value, &interval, false);
+}
+
+static void camera_update_timer(TdcPwCamera *cam, bool enable)
+{
+    camera_update_timer_delay(cam, enable, 0u);
+}
+
+/* Phase-locked wakeup fired immediately by tdc_outputs_publish_video_frame()
+ * so live frames trigger PipeWire processing with zero timer beat jitter. */
+static void on_camera_frame_event(void *userdata, uint64_t count)
+{
+    (void)count;
+    TdcPwCamera *cam = (TdcPwCamera *)userdata;
+    if (cam->stream == NULL || cam->act_state != TDC_PW_ACTIVITY_STREAMING) {
+        return;
+    }
+    /* Push fallback slate/heartbeat timer out behind active live cadence (~55 ms). */
+    camera_update_timer_delay(cam, true, 55000000ULL);
+    if (pw_stream_is_driving(cam->stream)) {
+        pw_stream_trigger_process(cam->stream);
+    }
 }
 
 static void on_camera_timer(void *userdata, uint64_t expirations)
@@ -75,6 +98,10 @@ static void on_camera_state_changed(void *userdata,
     (void)old_state;
     TdcPwCamera *cam = (TdcPwCamera *)userdata;
     TdcError err = TDC_OK;
+
+    atomic_store_explicit(&cam->streaming,
+                          (state == PW_STREAM_STATE_STREAMING),
+                          memory_order_release);
 
     switch (state) {
     case PW_STREAM_STATE_ERROR:
@@ -359,6 +386,7 @@ bool tdc_pw_camera_init(struct TdcOutputManager *mgr)
     memset(cam, 0, sizeof(*cam));
     cam->mgr = mgr;
     cam->node_id = TDC_NODE_ID_INVALID;
+    atomic_init(&cam->streaming, false);
     atomic_init(&cam->published_slot, UINT32_MAX);
     atomic_init(&cam->rt_reading_slot, UINT32_MAX);
     atomic_init(&cam->gate_session_gen, 0u);
@@ -394,6 +422,14 @@ bool tdc_pw_camera_init(struct TdcOutputManager *mgr)
         cam->stream = NULL;
         return false;
     }
+    cam->frame_event = pw_loop_add_event(l, on_camera_frame_event, cam);
+    if (cam->frame_event == NULL) {
+        pw_loop_destroy_source(l, cam->timer);
+        cam->timer = NULL;
+        pw_stream_destroy(cam->stream);
+        cam->stream = NULL;
+        return false;
+    }
 
     pw_stream_add_listener(cam->stream, &cam->stream_listener, &g_camera_events, cam);
 
@@ -410,6 +446,8 @@ bool tdc_pw_camera_init(struct TdcOutputManager *mgr)
         params,
         1u);
     if (res < 0) {
+        pw_loop_destroy_source(l, cam->frame_event);
+        cam->frame_event = NULL;
         pw_loop_destroy_source(l, cam->timer);
         cam->timer = NULL;
         pw_stream_destroy(cam->stream);
@@ -422,6 +460,11 @@ bool tdc_pw_camera_init(struct TdcOutputManager *mgr)
 void tdc_pw_camera_destroy(struct TdcOutputManager *mgr)
 {
     TdcPwCamera *cam = &mgr->camera;
+    atomic_store_explicit(&cam->streaming, false, memory_order_release);
+    if (cam->frame_event != NULL && mgr->loop != NULL) {
+        pw_loop_destroy_source(pw_thread_loop_get_loop(mgr->loop), cam->frame_event);
+        cam->frame_event = NULL;
+    }
     if (cam->timer != NULL && mgr->loop != NULL) {
         camera_update_timer(cam, false);
         pw_loop_destroy_source(pw_thread_loop_get_loop(mgr->loop), cam->timer);

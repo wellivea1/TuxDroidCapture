@@ -21,11 +21,13 @@
  *     bounded swr compensation (±500 ppm max).
  */
 
-#define TDC_AV_MAX_COMP_PPM     500.0
-#define TDC_PACING_SMOOTH_MIN_US  8000ULL   /* 8 ms floor */
-#define TDC_PACING_SMOOTH_MAX_US  65000ULL  /* 65 ms ceiling */
-#define TDC_PACING_SMOOTH_INIT_US 18000ULL  /* 18 ms initial smooth jitter cushion */
-#define TDC_PACING_JUMP_RESET_US  500000ULL /* 500 ms discontinuity resets anchor */
+#define TDC_AV_MAX_COMP_PPM           500.0
+#define TDC_PACING_SMOOTH_MIN_US      8000ULL   /* 8 ms floor */
+#define TDC_PACING_SMOOTH_MAX_US      65000ULL  /* 65 ms normal jitter ceiling */
+#define TDC_PACING_SMOOTH_BURST_MAX_US 320000ULL /* 320 ms wireless DTIM burst ceiling */
+#define TDC_PACING_SMOOTH_INIT_US     18000ULL  /* 18 ms initial smooth jitter cushion */
+#define TDC_PACING_JUMP_RESET_US      650000ULL /* 650 ms discontinuity resets anchor */
+#define TDC_AV_OFFSET_WINDOW          32u
 
 typedef struct TdcAvClock {
     TdcPacing pacing;
@@ -37,6 +39,12 @@ typedef struct TdcAvClock {
     uint64_t  last_video_arrival_us;
     double    jitter_ewma_us;
     double    target_playout_delay_us;
+    double    frame_interval_us;
+
+    /* Sliding window of (host_arrival - source_pts) for burst-resilient min/p90 estimation */
+    double    offset_window[TDC_AV_OFFSET_WINDOW];
+    uint32_t  window_count;
+    uint32_t  window_head;
 
     /* A/V alignment & drift tracking */
     bool      av_synced;

@@ -5,6 +5,7 @@
 #include <glib-unix.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <string.h>
 
 #define UI_ZOOM_MAX 8.0
@@ -38,6 +39,7 @@ struct TdcUiPreview {
     TdcPreviewFrame *pending_frame;
     guint fence_source;
     guint visibility_source;
+    guint tick_id;
 
     TdcPreviewToken token;
     TdcSize frame_size;
@@ -61,6 +63,9 @@ struct TdcUiPreview {
     bool failed;
     bool have_token;
     bool another_frame;
+    bool frame_dirty;
+    bool last_hidden;
+    bool have_hidden;
 };
 
 static void preview_pull(TdcUiPreview *preview);
@@ -216,8 +221,18 @@ static void clear_texture(TdcUiPreview *preview)
     preview->frame_size = (TdcSize){ 0, 0 };
 }
 
+static void stop_frame_tick(TdcUiPreview *preview)
+{
+    if (preview->tick_id != 0u && preview->root != NULL) {
+        gtk_widget_remove_tick_callback(preview->root, preview->tick_id);
+        preview->tick_id = 0u;
+    }
+    preview->frame_dirty = false;
+}
+
 static void preview_black(TdcUiPreview *preview)
 {
+    stop_frame_tick(preview);
     clear_pending(preview);
     clear_texture(preview);
     preview->have_token = false;
@@ -638,9 +653,24 @@ static void preview_pull(TdcUiPreview *preview)
 
     if (desc->kind == TDC_PREVIEW_KIND_DMABUF
         && desc->payload.dmabuf.acquire_sync_fd >= 0) {
+        /* Fast-path: if the Vulkan SYNC_FD is already signaled when the VSync
+         * tick fires, upload immediately in this frame instead of slipping a
+         * full 16.6 ms display cycle! */
+        struct pollfd pfd = {
+            .fd = desc->payload.dmabuf.acquire_sync_fd,
+            .events = POLLIN,
+            .revents = 0
+        };
+        int pr = poll(&pfd, 1, 0);
+        if (pr > 0 && (pfd.revents & POLLIN) != 0
+            && (pfd.revents & (POLLERR | POLLNVAL)) == 0) {
+            upload_frame(preview, frame);
+            return;
+        }
+
         preview->pending_frame = frame;
         preview->fence_source = g_unix_fd_add_full(
-            G_PRIORITY_DEFAULT,
+            G_PRIORITY_HIGH,
             desc->payload.dmabuf.acquire_sync_fd,
             G_IO_IN | G_IO_ERR | G_IO_HUP | G_IO_NVAL,
             on_fence_ready,
@@ -657,6 +687,37 @@ static void preview_pull(TdcUiPreview *preview)
     }
 
     upload_frame(preview, frame);
+}
+
+static gboolean on_frame_clock_tick(GtkWidget *widget,
+                                    GdkFrameClock *frame_clock,
+                                    gpointer user_data)
+{
+    TdcUiPreview *preview = user_data;
+
+    (void)widget;
+    (void)frame_clock;
+
+    if (preview == NULL || preview->app == NULL || preview->app->closing
+        || !preview->active) {
+        if (preview != NULL) {
+            preview->tick_id = 0u;
+            preview->frame_dirty = false;
+        }
+        return G_SOURCE_REMOVE;
+    }
+
+    if (preview->frame_dirty) {
+        preview->frame_dirty = false;
+        preview_pull(preview);
+    }
+
+    if (!preview->frame_dirty) {
+        preview->tick_id = 0u;
+        return G_SOURCE_REMOVE;
+    }
+
+    return G_SOURCE_CONTINUE;
 }
 
 static bool visibility_equal(TdcPreviewVisibility a,
@@ -1574,6 +1635,7 @@ static void preview_destroy(gpointer user_data)
         g_source_remove(preview->visibility_source);
     }
 
+    stop_frame_tick(preview);
     clear_pending(preview);
     disconnect_surface(preview);
 
@@ -1824,6 +1886,10 @@ void tdc_ui_preview_widget_sync(TdcUiApp *app,
                              enabled && zoom < UI_ZOOM_MAX);
     gtk_widget_set_sensitive(GTK_WIDGET(preview->reset), enabled);
 
+    bool hidden_changed = !preview->have_hidden || (preview->last_hidden != hidden);
+    preview->last_hidden = hidden;
+    preview->have_hidden = true;
+
     update_placeholder(preview, snap, pres);
     update_cursor(preview);
 
@@ -1831,15 +1897,34 @@ void tdc_ui_preview_widget_sync(TdcUiApp *app,
         preview_pull(preview);
     }
 
-    if (enabled) {
+    if (enabled && (!preview->have_token || changed || hidden_changed)) {
         preview_queue_visibility(preview);
     }
 }
 
 void tdc_ui_preview_widget_notify_ready(TdcUiApp *app)
 {
-    if (app != NULL && app->preview != NULL && !app->closing) {
-        preview_pull(app->preview);
+    if (app == NULL || app->preview == NULL || app->closing) {
+        return;
+    }
+    TdcUiPreview *preview = app->preview;
+    if (!preview->active) {
+        return;
+    }
+
+    /* Pull immediately for the very first frame (zero startup latency + instant
+     * test verification) or if no GdkFrameClock is active; steady-state frames
+     * align to the Wayland/X11 VSync clock to eliminate display beat judder. */
+    if (preview->texture == NULL || preview->root == NULL
+        || gtk_widget_get_frame_clock(preview->root) == NULL) {
+        preview_pull(preview);
+        return;
+    }
+
+    preview->frame_dirty = true;
+    if (preview->tick_id == 0u) {
+        preview->tick_id = gtk_widget_add_tick_callback(
+            preview->root, on_frame_clock_tick, preview, NULL);
     }
 }
 
