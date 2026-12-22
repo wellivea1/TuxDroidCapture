@@ -42,6 +42,9 @@ struct TdcLinuxBackend {
     void                  *hook_user_data;
 
     char                   config_path[TDC_STORE_PATH_MAX];
+    char                   resolved_scrcpy_exe[TDC_PATH_MAX];
+    char                   resolved_scrcpy_server[TDC_PATH_MAX];
+    char                   resolved_shader_dir[TDC_PATH_MAX];
     TdcDependenciesConfig  deps_cfg;
 
     TdcOutputManager      *outputs;
@@ -301,66 +304,168 @@ static const char *current_adb_exe(const TdcLinuxBackend *b)
     return "adb";
 }
 
+static bool probe_file_mode(const char *path, int mode)
+{
+    return path != NULL && path[0] != '\0' && access(path, mode) == 0;
+}
+
+static bool probe_shader_dir(const char *dir)
+{
+    if (dir == NULL || dir[0] == '\0') {
+        return false;
+    }
+    char probe[TDC_PATH_MAX];
+    int n = snprintf(probe, sizeof(probe), "%s/scale.frag.spv", dir);
+    return n > 0 && (size_t)n < sizeof(probe) && access(probe, R_OK) == 0;
+}
+
+static void resolve_bundled_paths(TdcLinuxBackend *b)
+{
+    char exe_dir[TDC_PATH_MAX];
+    exe_dir[0] = '\0';
+    ssize_t exe_len = readlink("/proc/self/exe", exe_dir, sizeof(exe_dir) - 1u);
+    if (exe_len > 0) {
+        exe_dir[exe_len] = '\0';
+        char *slash = strrchr(exe_dir, '/');
+        if (slash != NULL) {
+            *slash = '\0';
+        } else {
+            exe_dir[0] = '\0';
+        }
+    }
+
+    /* 1. scrcpy-tdc executable */
+    if (exe_dir[0] != '\0') {
+        static const char *const rel_scrcpy[] = {
+            "%s/scrcpy-tdc",
+            "%s/../scrcpy-tdc/scrcpy-tdc",
+            "%s/../libexec/tuxdroid-capture/scrcpy-tdc",
+        };
+        for (size_t i = 0u; i < sizeof(rel_scrcpy) / sizeof(rel_scrcpy[0]); ++i) {
+            char cand[TDC_PATH_MAX];
+            int n = snprintf(cand, sizeof(cand), rel_scrcpy[i], exe_dir);
+            if (n > 0 && (size_t)n < sizeof(cand) && probe_file_mode(cand, X_OK)) {
+                (void)snprintf(b->resolved_scrcpy_exe, sizeof(b->resolved_scrcpy_exe), "%s", cand);
+                break;
+            }
+        }
+    }
+    if (b->resolved_scrcpy_exe[0] == '\0') {
+        static const char *const fallback_scrcpy[] = {
+            "build/scrcpy-tdc/scrcpy-tdc",
+            "./scrcpy-tdc",
+            "/usr/libexec/tuxdroid-capture/scrcpy-tdc",
+            "/usr/local/libexec/tuxdroid-capture/scrcpy-tdc",
+        };
+        for (size_t i = 0u; i < sizeof(fallback_scrcpy) / sizeof(fallback_scrcpy[0]); ++i) {
+            if (probe_file_mode(fallback_scrcpy[i], X_OK)) {
+                (void)snprintf(b->resolved_scrcpy_exe, sizeof(b->resolved_scrcpy_exe),
+                               "%s", fallback_scrcpy[i]);
+                break;
+            }
+        }
+    }
+
+    /* 2. scrcpy-server-tdc companion JAR */
+    if (exe_dir[0] != '\0') {
+        static const char *const rel_server[] = {
+            "%s/scrcpy-server-tdc",
+            "%s/../scrcpy-tdc/scrcpy-server-tdc",
+            "%s/../android-server/scrcpy-server-tdc",
+            "%s/../share/tuxdroid-capture/scrcpy-server-tdc",
+        };
+        for (size_t i = 0u; i < sizeof(rel_server) / sizeof(rel_server[0]); ++i) {
+            char cand[TDC_PATH_MAX];
+            int n = snprintf(cand, sizeof(cand), rel_server[i], exe_dir);
+            if (n > 0 && (size_t)n < sizeof(cand) && probe_file_mode(cand, R_OK)) {
+                (void)snprintf(b->resolved_scrcpy_server, sizeof(b->resolved_scrcpy_server), "%s", cand);
+                break;
+            }
+        }
+    }
+    if (b->resolved_scrcpy_server[0] == '\0') {
+        static const char *const fallback_server[] = {
+            "build/scrcpy-tdc/scrcpy-server-tdc",
+            "build/android-server/scrcpy-server-tdc",
+            "/usr/share/tuxdroid-capture/scrcpy-server-tdc",
+            "/usr/local/share/tuxdroid-capture/scrcpy-server-tdc",
+        };
+        for (size_t i = 0u; i < sizeof(fallback_server) / sizeof(fallback_server[0]); ++i) {
+            if (probe_file_mode(fallback_server[i], R_OK)) {
+                (void)snprintf(b->resolved_scrcpy_server, sizeof(b->resolved_scrcpy_server),
+                               "%s", fallback_server[i]);
+                break;
+            }
+        }
+    }
+
+    /* 3. Compiled SPIR-V shader directory */
+    if (exe_dir[0] != '\0') {
+        static const char *const rel_shaders[] = {
+            "%s",
+            "%s/shaders",
+            "%s/../share/tuxdroid-capture/shaders",
+        };
+        for (size_t i = 0u; i < sizeof(rel_shaders) / sizeof(rel_shaders[0]); ++i) {
+            char cand[TDC_PATH_MAX];
+            int n = snprintf(cand, sizeof(cand), rel_shaders[i], exe_dir);
+            if (n > 0 && (size_t)n < sizeof(cand) && probe_shader_dir(cand)) {
+                (void)snprintf(b->resolved_shader_dir, sizeof(b->resolved_shader_dir), "%s", cand);
+                break;
+            }
+        }
+    }
+    if (b->resolved_shader_dir[0] == '\0') {
+        static const char *const fallback_shaders[] = {
+            "build/meson",
+            "/usr/share/tuxdroid-capture/shaders",
+            "/usr/local/share/tuxdroid-capture/shaders",
+        };
+        for (size_t i = 0u; i < sizeof(fallback_shaders) / sizeof(fallback_shaders[0]); ++i) {
+            if (probe_shader_dir(fallback_shaders[i])) {
+                (void)snprintf(b->resolved_shader_dir, sizeof(b->resolved_shader_dir),
+                               "%s", fallback_shaders[i]);
+                break;
+            }
+        }
+    }
+}
+
 static const char *current_scrcpy_exe(const TdcLinuxBackend *b)
 {
     if (b->deps_cfg.scrcpy.mode == TDC_DEPENDENCY_CUSTOM && b->deps_cfg.scrcpy.path[0] != '\0') {
         return b->deps_cfg.scrcpy.path;
     }
     const char *env_exe = getenv("TDC_SCRCPY_PATH");
-    if (env_exe != NULL && env_exe[0] != '\0' && access(env_exe, X_OK) == 0) {
+    if (probe_file_mode(env_exe, X_OK)) {
         return env_exe;
     }
-    static const char *const candidates[] = {
-        "build/scrcpy-tdc/scrcpy-tdc",
-        "./scrcpy-tdc",
-        "/usr/libexec/tuxdroid-capture/scrcpy-tdc",
-        "/usr/local/libexec/tuxdroid-capture/scrcpy-tdc",
-    };
-    for (size_t i = 0u; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
-        if (access(candidates[i], X_OK) == 0) {
-            return candidates[i];
-        }
+    if (probe_file_mode(b->resolved_scrcpy_exe, X_OK)) {
+        return b->resolved_scrcpy_exe;
     }
     return "scrcpy-tdc";
 }
 
-static const char *current_scrcpy_server_path(void)
+static const char *current_scrcpy_server_path(const TdcLinuxBackend *b)
 {
     const char *env_srv = getenv("SCRCPY_SERVER_PATH");
-    if (env_srv != NULL && env_srv[0] != '\0' && access(env_srv, R_OK) == 0) {
+    if (probe_file_mode(env_srv, R_OK)) {
         return env_srv;
     }
-    static const char *const candidates[] = {
-        "build/scrcpy-tdc/scrcpy-server-tdc",
-        "build/android-server/scrcpy-server-tdc",
-        "/usr/share/tuxdroid-capture/scrcpy-server-tdc",
-        "/usr/local/share/tuxdroid-capture/scrcpy-server-tdc",
-    };
-    for (size_t i = 0u; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
-        if (access(candidates[i], R_OK) == 0) {
-            return candidates[i];
-        }
+    if (probe_file_mode(b->resolved_scrcpy_server, R_OK)) {
+        return b->resolved_scrcpy_server;
     }
     return NULL;
 }
 
-static const char *current_shader_dir(void)
+static const char *current_shader_dir(const TdcLinuxBackend *b)
 {
     const char *env_dir = getenv("TDC_SHADER_DIR");
     if (env_dir != NULL && env_dir[0] != '\0' && access(env_dir, R_OK | X_OK) == 0) {
         return env_dir;
     }
-    static const char *const candidates[] = {
-        "build/meson",
-        "/usr/share/tuxdroid-capture/shaders",
-        "/usr/local/share/tuxdroid-capture/shaders",
-    };
-    for (size_t i = 0u; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
-        char probe[512];
-        int n = snprintf(probe, sizeof(probe), "%s/scale.frag.spv", candidates[i]);
-        if (n > 0 && (size_t)n < sizeof(probe) && access(probe, R_OK) == 0) {
-            return candidates[i];
-        }
+    if (b->resolved_shader_dir[0] != '\0' && probe_shader_dir(b->resolved_shader_dir)) {
+        return b->resolved_shader_dir;
     }
     return NULL;
 }
@@ -704,7 +809,7 @@ static TdcError spawn_worker_with_slot(TdcLinuxBackend *b,
     task->adb_exe[0] = '\0';
     (void)snprintf(task->adb_exe, sizeof(task->adb_exe), "%s", current_adb_exe(b));
     (void)snprintf(task->scrcpy_exe, sizeof(task->scrcpy_exe), "%s", current_scrcpy_exe(b));
-    const char *srv = current_scrcpy_server_path();
+    const char *srv = current_scrcpy_server_path(b);
     if (srv != NULL) {
         (void)snprintf(task->server_path, sizeof(task->server_path), "%s", srv);
     }
@@ -995,9 +1100,18 @@ static gboolean on_scheduled_timer(gpointer data)
         ev.observed_at_us = tdc_clock_monotonic_ns() / 1000ULL;
         ev.error = TDC_OK;
         switch (tf->token.kind) {
-        case TDC_OP_RECONNECT: ev.kind = TDC_EVENT_RECONNECT_DUE; break;
-        case TDC_OP_SESSION:   ev.kind = TDC_EVENT_RESTART_DUE; break;
-        default:               ev.kind = TDC_EVENT_WATCHDOG; break;
+        case TDC_OP_RECONNECT:     ev.kind = TDC_EVENT_RECONNECT_DUE; break;
+        case TDC_OP_RESTART_TIMER: ev.kind = TDC_EVENT_RESTART_DUE; break;
+        default:                   ev.kind = TDC_EVENT_WATCHDOG; break;
+        }
+        ev.sequence = 1u;
+        if (b->controller != NULL
+            && (unsigned)tf->token.kind < (unsigned)TDC_OP_COUNT) {
+            const TdcStateSnapshot *snap = tdc_controller_snapshot(b->controller);
+            if (snap != NULL && snap->operations[tf->token.kind].active
+                && tdc_operation_token_equal(tf->token, snap->operations[tf->token.kind].token)) {
+                ev.sequence = snap->operations[tf->token.kind].last_sequence + 1u;
+            }
         }
         if (b->sink != NULL) {
             b->sink(&ev, b->sink_user_data);
@@ -1103,6 +1217,19 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
             emit_event_async(b, &vev);
         }
 
+        TdcGeneration init_video_epoch = UINT64_C(1);
+        if (b->controller != NULL) {
+            const TdcStateSnapshot *snap = tdc_controller_snapshot(b->controller);
+            if (snap != NULL) {
+                if (snap->revisions.video_epoch != TDC_GENERATION_NONE) {
+                    init_video_epoch = snap->revisions.video_epoch;
+                }
+                if (snap->revisions.preview_vis_gen != TDC_GENERATION_NONE) {
+                    b->preview_vis_gen = snap->revisions.preview_vis_gen;
+                }
+            }
+        }
+
         TdcMediaSessionDeps deps = {
             .outputs = b->outputs,
             .preview_mailbox = b->mailbox,
@@ -1110,12 +1237,14 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
             .on_event = on_output_event,
             .event_user_data = b,
             .scrcpy_exe = current_scrcpy_exe(b),
-            .scrcpy_server_path = current_scrcpy_server_path(),
+            .scrcpy_server_path = current_scrcpy_server_path(b),
             .adb_exe = current_adb_exe(b),
-            .shader_dir = current_shader_dir(),
+            .shader_dir = current_shader_dir(b),
             .allow_vaapi = true,
             .output_width = out_w,
             .output_height = out_h,
+            .session_token = request->token,
+            .initial_video_epoch = init_video_epoch,
         };
         b->session = tdc_media_session_start_process(plan, &b->last_composition, &deps);
         if (b->session == NULL) {
@@ -1332,11 +1461,20 @@ static void linux_invalidate_session_sync(TdcBackend *backend,
                                           TdcVideoContentState next_video_state)
 {
     TdcLinuxBackend *b = as_linux(backend);
+    if (new_preview_vis_gen != TDC_GENERATION_NONE) {
+        b->preview_vis_gen = new_preview_vis_gen;
+    }
     if (b->mailbox != NULL) {
         tdc_preview_mailbox_invalidate(b->mailbox,
                                        new_session_gen,
                                        new_video_epoch,
                                        new_preview_vis_gen);
+    }
+    if (b->session != NULL && new_preview_vis_gen != TDC_GENERATION_NONE) {
+        tdc_media_session_set_preview_visibility(b->session,
+                                                 b->preview_active,
+                                                 b->preview_vis_gen,
+                                                 b->preview_canvas);
     }
     if (b->outputs != NULL) {
         tdc_outputs_set_video_gate(b->outputs,
@@ -1431,6 +1569,8 @@ TdcLinuxBackend *tdc_linux_backend_create(const TdcLinuxBackendOpts *opts)
         char err[TDC_STORE_ERROR_MAX];
         (void)tdc_config_store_default_path(b->config_path, err);
     }
+
+    resolve_bundled_paths(b);
 
     tdc_composition_defaults(&b->last_composition);
     b->preview_active = true;

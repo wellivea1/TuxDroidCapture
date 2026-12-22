@@ -129,6 +129,32 @@ static void advance_stage(LiveCtx *ctx)
             assert(tdc_controller_snapshot(ctx->ctrl)->pairing.stage == TDC_PAIR_CANCELED);
             printf("Live Backend Stage 4 OK: QR wait start + cancel + secret scrub\n");
 
+            /* Stage 5: Verify executable-relative scrcpy-tdc & server resolution from /tmp CWD. */
+            TdcCommand dep_patch;
+            memset(&dep_patch, 0, sizeof(dep_patch));
+            dep_patch.kind = TDC_CMD_PATCH_SETTING;
+            dep_patch.issued_at_us = now_us();
+            dep_patch.data.patch.setting = TDC_SETTING_ADB_OVERRIDE;
+            dep_patch.data.patch.value.dependency.mode = TDC_DEPENDENCY_CUSTOM;
+            snprintf(dep_patch.data.patch.value.dependency.path,
+                     sizeof(dep_patch.data.patch.value.dependency.path),
+                     "/usr/bin/adb");
+            assert(tdc_controller_dispatch(ctx->ctrl, &dep_patch) == TDC_OK);
+
+            TdcCommand dcmd;
+            memset(&dcmd, 0, sizeof(dcmd));
+            dcmd.kind = TDC_CMD_APPLY_DEPENDENCIES;
+            dcmd.issued_at_us = now_us();
+            assert(tdc_controller_dispatch(ctx->ctrl, &dcmd) == TDC_OK);
+            ctx->stage = 4;
+        }
+    } else if (ctx->stage == 4) {
+        if (!snap->dependencies.applying && snap->dependencies.adb_verified) {
+            printf("Live Backend Stage 5 OK: deps from /tmp CWD client=%d server=%d\n",
+                   snap->dependencies.managed_client_verified ? 1 : 0,
+                   snap->dependencies.server_verified ? 1 : 0);
+            assert(snap->dependencies.managed_client_verified);
+            assert(snap->dependencies.server_verified);
             ctx->passed = true;
             g_main_loop_quit(ctx->loop);
         }
@@ -155,6 +181,9 @@ static gboolean on_timeout(gpointer user_data)
 
 int main(void)
 {
+    /* Run from /tmp to prove /proc/self/exe resolution works from any working directory. */
+    assert(chdir("/tmp") == 0);
+
     char dir[] = "/tmp/tdc_live_cfg_XXXXXX";
     assert(mkdtemp(dir) != NULL);
     char cfg_path[512];

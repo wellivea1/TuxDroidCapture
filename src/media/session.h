@@ -41,6 +41,8 @@ typedef struct TdcMediaSessionDeps {
     bool               allow_vaapi;
     uint32_t           output_width;       /* Negotiated PipeWire target W (default 1280) */
     uint32_t           output_height;      /* Negotiated PipeWire target H (default 720) */
+    TdcOperationToken  session_token;      /* Active TDC_OP_SESSION token (optional in tests) */
+    TdcGeneration      initial_video_epoch;/* Starting video_epoch (defaults to 1 if 0) */
 } TdcMediaSessionDeps;
 
 /* Starts a session reading Export Protocol v4 packets from an already-connected

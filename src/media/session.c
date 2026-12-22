@@ -67,9 +67,14 @@ static void session_emit(TdcMediaSession *s,
     memset(&ev, 0, sizeof(ev));
     ev.kind = kind;
     ev.origin = origin;
-    ev.token.kind = TDC_OP_SESSION;
-    ev.token.operation_rev = s->plan.token.session_gen;
-    ev.token.deps.session = s->plan.token;
+    if (s->deps.session_token.kind == TDC_OP_SESSION
+        && s->deps.session_token.operation_rev != TDC_REVISION_NONE) {
+        ev.token = s->deps.session_token;
+    } else {
+        ev.token.kind = TDC_OP_SESSION;
+        ev.token.operation_rev = s->plan.token.session_gen;
+        ev.token.deps.session = s->plan.token;
+    }
     ev.sequence = ++s->event_seq;
     ev.observed_at_us = tdc_clock_monotonic_ns() / 1000ULL;
     ev.error = err;
@@ -280,7 +285,9 @@ static void *session_thread_main(void *arg)
         }
     }
 
-    s->video_epoch = 1u;
+    s->video_epoch = (s->deps.initial_video_epoch != TDC_GENERATION_NONE)
+                         ? s->deps.initial_video_epoch
+                         : UINT64_C(1);
 
     while (s->cancel_flag == 0) {
         TdcWireHeader hdr;
@@ -357,6 +364,12 @@ static void *session_thread_main(void *arg)
                     ed.session_started.effective.actual.size.width = hdr.width;
                     ed.session_started.effective.actual.size.height = hdr.height;
                     ed.session_started.effective.start_options = s->plan.start_options;
+                    if (s->plan.profile.requested.kind == TDC_SOURCE_CAMERA
+                        && s->plan.profile.requested.source.camera.camera.kind == TDC_CAMERA_PHYSICAL) {
+                        ed.session_started.effective.confirmed_camera =
+                            s->plan.profile.requested.source.camera.camera;
+                        ed.session_started.effective.physical_member_confirmed = true;
+                    }
                     ed.session_started.video_epoch = s->video_epoch;
                     ed.session_started.initial_size.width = hdr.width;
                     ed.session_started.initial_size.height = hdr.height;
@@ -375,11 +388,7 @@ static void *session_thread_main(void *arg)
                     session_emit(s, TDC_EVENT_VIDEO_EPOCH_CHANGED, TDC_ORIGIN_VIDEO_PIPELINE, TDC_OK, &ed);
                 }
             } else if (hdr.stream == TDC_WIRE_STREAM_AUDIO) {
-                if (s->vk_renderer != NULL) {
-        tdc_vk_renderer_destroy(s->vk_renderer);
-        s->vk_renderer = NULL;
-    }
-    if (apipe != NULL) {
+                if (apipe != NULL) {
                     tdc_audio_pipe_destroy(apipe);
                     apipe = NULL;
                 }
@@ -391,11 +400,7 @@ static void *session_thread_main(void *arg)
                     .extradata_size = 0u,
                 };
                 apipe = tdc_audio_pipe_create(&acfg);
-                if (s->vk_renderer != NULL) {
-        tdc_vk_renderer_destroy(s->vk_renderer);
-        s->vk_renderer = NULL;
-    }
-    if (apipe != NULL) {
+                if (apipe != NULL) {
                     audio_active = true;
                     if (s->deps.outputs != NULL) {
                         tdc_outputs_set_audio_gate(s->deps.outputs, true, true);
@@ -556,7 +561,7 @@ TdcMediaSession *tdc_media_session_start_process(const TdcLaunchPlan *plan,
         .env_overrides = (envc > 0u) ? envp : NULL,
         .capture_stdin = false,
         .capture_stdout = false,
-        .capture_stderr = true,
+        .capture_stderr = false,
         .inherit_fd = sv[1],
         .inherit_target = child_export_fd,
     };
