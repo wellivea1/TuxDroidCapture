@@ -21,6 +21,13 @@ typedef struct LiveCtx {
     bool           timed_out;
 } LiveCtx;
 
+static TdcError noop_qr_consumer(const char *payload, size_t len, void *user_data)
+{
+    (void)user_data;
+    assert(payload != NULL && len > 0u);
+    return TDC_OK;
+}
+
 static uint64_t now_us(void)
 {
     return tdc_clock_monotonic_ns() / 1000ULL;
@@ -93,6 +100,35 @@ static void advance_stage(LiveCtx *ctx)
                    (unsigned long long)snap->diagnostics.mic_test.evidence.buffers_received_count.value);
             assert(snap->diagnostics.mic_test.evidence_tier == TDC_EVIDENCE_LOCAL_RECEIVER);
             assert(snap->diagnostics.mic_test.evidence.stopped_silence_verified.value);
+
+            /* Stage 4: Exercise live QR wait subscription + clean cancel & secret scrub. */
+            char qr_inst[TDC_QR_INSTANCE_MAX] = {0};
+            TdcPairingSecret *qr_sec = NULL;
+            assert(tdc_pairing_secret_create_qr(qr_inst, noop_qr_consumer, NULL, &qr_sec) == TDC_OK);
+            assert(qr_sec != NULL);
+
+            TdcCommand qcmd;
+            memset(&qcmd, 0, sizeof(qcmd));
+            qcmd.kind = TDC_CMD_PAIR_AND_CONNECT;
+            qcmd.issued_at_us = now_us();
+            qcmd.data.pair.method = TDC_PAIR_QR;
+            snprintf(qcmd.data.pair.qr_instance, sizeof(qcmd.data.pair.qr_instance), "%s", qr_inst);
+            qcmd.data.pair.secret = &qr_sec;
+            assert(tdc_controller_dispatch(ctx->ctrl, &qcmd) == TDC_OK);
+            assert(qr_sec == NULL);
+
+            const TdcStateSnapshot *qsnap = tdc_controller_snapshot(ctx->ctrl);
+            assert(qsnap->pairing.stage == TDC_PAIR_WAITING_FOR_SERVICE);
+
+            TdcCommand ccmd;
+            memset(&ccmd, 0, sizeof(ccmd));
+            ccmd.kind = TDC_CMD_CANCEL_PAIRING;
+            ccmd.issued_at_us = now_us();
+            ccmd.data.cancel_pair = qsnap->pairing.token;
+            assert(tdc_controller_dispatch(ctx->ctrl, &ccmd) == TDC_OK);
+            assert(tdc_controller_snapshot(ctx->ctrl)->pairing.stage == TDC_PAIR_CANCELED);
+            printf("Live Backend Stage 4 OK: QR wait start + cancel + secret scrub\n");
+
             ctx->passed = true;
             g_main_loop_quit(ctx->loop);
         }

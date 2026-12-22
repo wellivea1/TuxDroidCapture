@@ -59,6 +59,17 @@ struct TdcLinuxBackend {
     pthread_mutex_t        ops_mu;
     TdcInflightOp          ops[TDC_MAX_INFLIGHT_OPS];
     TdcOperationToken      discovery_token;
+    bool                   qr_active;
+    bool                   qr_pair_launched;
+    TdcOperationToken      qr_token;
+    char                   qr_instance[TDC_QR_INSTANCE_MAX];
+    uint64_t               qr_expires_at_us;
+    TdcPairingSecret      *qr_secret;
+    int                    qr_op_slot;
+    guint                  poll_source_id;
+    uint32_t               poll_tick_count;
+    _Atomic bool           mdns_poll_inflight;
+    _Atomic bool           devices_poll_inflight;
     _Atomic uint64_t       event_seq;
     _Atomic bool           shutting_down;
     _Atomic uint32_t       active_workers;
@@ -74,36 +85,82 @@ static TdcLinuxBackend *as_linux(TdcBackend *b)
     return (TdcLinuxBackend *)b;
 }
 
+static void check_qr_wait_on_main(TdcLinuxBackend *b);
+static void trigger_bg_discovery_poll(TdcLinuxBackend *b);
+static void trigger_bg_devices_poll(TdcLinuxBackend *b);
+
 static gboolean deliver_event_on_main(gpointer data)
 {
     MarshaledEvent *me = (MarshaledEvent *)data;
     TdcLinuxBackend *b = me->backend;
     if (!atomic_load_explicit(&b->shutting_down, memory_order_acquire)
         && b->sink != NULL) {
-        /* Resolve active standing subscription tokens on the main context. */
+        /* Resolve active standing subscription tokens and strictly monotonic
+         * sequences on the main context so concurrent Avahi + ADB mDNS + poll
+         * batches never collide or fail as stale. */
         if (b->controller != NULL) {
             const TdcStateSnapshot *snap = tdc_controller_snapshot(b->controller);
             if (snap != NULL) {
-                TdcOperationKind op = TDC_OP_NONE;
+                TdcOperationKind standing = TDC_OP_NONE;
                 if (me->event.kind == TDC_EVENT_PW_NODE_CHANGED) {
-                    op = (me->event.data.pw_node.output == TDC_OUTPUT_CAMERA)
-                             ? TDC_OP_PW_CAMERA
-                             : TDC_OP_PW_MIC;
+                    standing = (me->event.data.pw_node.output == TDC_OUTPUT_CAMERA)
+                                   ? TDC_OP_PW_CAMERA
+                                   : TDC_OP_PW_MIC;
                 } else if (me->event.kind == TDC_EVENT_V4L2_CHANGED) {
-                    op = TDC_OP_V4L2;
+                    standing = TDC_OP_V4L2;
                 } else if (me->event.kind == TDC_EVENT_TIMING_TRACE_CHANGED) {
-                    op = TDC_OP_DIAGNOSTICS;
-                } else if (me->event.kind == TDC_EVENT_DISCOVERY_BATCH
-                           && me->event.origin == TDC_ORIGIN_AVAHI) {
-                    op = TDC_OP_DISCOVERY;
+                    standing = TDC_OP_DIAGNOSTICS;
+                } else if (me->event.kind == TDC_EVENT_DISCOVERY_BATCH) {
+                    standing = TDC_OP_DISCOVERY;
+                } else if (me->event.kind == TDC_EVENT_DEVICE_INVENTORY) {
+                    standing = TDC_OP_TRACK_DEVICES;
                 }
-                if (op != TDC_OP_NONE && snap->operations[op].active) {
-                    me->event.token = snap->operations[op].token;
-                    me->event.sequence = snap->operations[op].last_sequence + 1u;
+                if (standing != TDC_OP_NONE && snap->operations[standing].active) {
+                    me->event.token = snap->operations[standing].token;
+                    me->event.sequence = snap->operations[standing].last_sequence + 1u;
+                } else if (me->event.token.kind != TDC_OP_NONE
+                           && (unsigned)me->event.token.kind < (unsigned)TDC_OP_COUNT
+                           && snap->operations[me->event.token.kind].active
+                           && tdc_operation_token_equal(
+                                  me->event.token,
+                                  snap->operations[me->event.token.kind].token)) {
+                    me->event.sequence =
+                        snap->operations[me->event.token.kind].last_sequence + 1u;
                 }
             }
         }
+
+        if (me->event.kind == TDC_EVENT_PAIR_COMPLETED) {
+            pthread_mutex_lock(&b->ops_mu);
+            if (b->qr_active
+                && tdc_operation_token_equal(b->qr_token, me->event.token)) {
+                b->qr_active = false;
+                b->qr_pair_launched = false;
+                b->qr_op_slot = -1;
+                if (b->qr_secret != NULL) {
+                    tdc_pairing_secret_scrub(b->qr_secret);
+                    b->qr_secret = NULL;
+                }
+            }
+            pthread_mutex_unlock(&b->ops_mu);
+        }
+
         b->sink(&me->event, b->sink_user_data);
+
+        /* Advance QR wait state after discovery/pairing events settle. */
+        check_qr_wait_on_main(b);
+
+        if (me->event.kind == TDC_EVENT_PAIR_COMPLETED && me->event.error == TDC_OK) {
+            if (b->avahi != NULL) {
+                tdc_avahi_browser_refresh(b->avahi);
+            }
+            trigger_bg_discovery_poll(b);
+            trigger_bg_devices_poll(b);
+        } else if (me->event.kind == TDC_EVENT_CONNECT_COMPLETED
+                   && me->event.error == TDC_OK) {
+            trigger_bg_devices_poll(b);
+        }
+
         if (b->on_state_event != NULL) {
             b->on_state_event(b->hook_user_data);
         }
@@ -185,6 +242,13 @@ static void on_avahi_batch(const TdcMdnsBatch *batch, uint64_t now_us, void *use
     pthread_mutex_lock(&b->ops_mu);
     TdcOperationToken tok = b->discovery_token;
     pthread_mutex_unlock(&b->ops_mu);
+    if ((tok.kind != TDC_OP_DISCOVERY || tok.operation_rev == TDC_REVISION_NONE)
+        && b->controller != NULL) {
+        const TdcStateSnapshot *snap = tdc_controller_snapshot(b->controller);
+        if (snap != NULL && snap->operations[TDC_OP_DISCOVERY].active) {
+            tok = snap->operations[TDC_OP_DISCOVERY].token;
+        }
+    }
     if (tok.kind != TDC_OP_DISCOVERY || tok.operation_rev == TDC_REVISION_NONE) {
         return;
     }
@@ -314,6 +378,8 @@ typedef struct WorkerTask {
     char              config_path[TDC_STORE_PATH_MAX];
     char             *preencoded_export;
     size_t            preencoded_export_len;
+    bool              clear_mdns_inflight;
+    bool              clear_devices_inflight;
 } WorkerTask;
 
 static void run_worker_task(WorkerTask *t)
@@ -587,6 +653,12 @@ static void run_worker_task(WorkerTask *t)
         tdc_pairing_secret_scrub(t->owned_secret);
         t->owned_secret = NULL;
     }
+    if (t->clear_mdns_inflight) {
+        atomic_store_explicit(&b->mdns_poll_inflight, false, memory_order_release);
+    }
+    if (t->clear_devices_inflight) {
+        atomic_store_explicit(&b->devices_poll_inflight, false, memory_order_release);
+    }
     release_op_slot(b, t->op_slot);
     atomic_fetch_sub_explicit(&b->active_workers, 1u, memory_order_release);
     free(t);
@@ -596,6 +668,313 @@ static void *worker_thread_entry(void *arg)
 {
     run_worker_task((WorkerTask *)arg);
     return NULL;
+}
+
+static TdcError spawn_worker_with_slot(TdcLinuxBackend *b,
+                                       int slot,
+                                       TdcRequestKind kind,
+                                       TdcOperationToken token,
+                                       const TdcRequestData *data,
+                                       TdcPairingSecret *owned_secret,
+                                       bool clear_mdns,
+                                       bool clear_devices)
+{
+    WorkerTask *task = (WorkerTask *)calloc(1u, sizeof(*task));
+    if (task == NULL) {
+        tdc_pairing_secret_scrub(owned_secret);
+        if (clear_mdns) {
+            atomic_store_explicit(&b->mdns_poll_inflight, false, memory_order_release);
+        }
+        if (clear_devices) {
+            atomic_store_explicit(&b->devices_poll_inflight, false, memory_order_release);
+        }
+        release_op_slot(b, slot);
+        return TDC_ERR_NO_MEMORY;
+    }
+    task->backend = b;
+    task->op_slot = slot;
+    task->kind = kind;
+    task->token = token;
+    if (data != NULL) {
+        task->data = *data;
+    }
+    task->owned_secret = owned_secret;
+    task->clear_mdns_inflight = clear_mdns;
+    task->clear_devices_inflight = clear_devices;
+    task->adb_exe[0] = '\0';
+    (void)snprintf(task->adb_exe, sizeof(task->adb_exe), "%s", current_adb_exe(b));
+    (void)snprintf(task->scrcpy_exe, sizeof(task->scrcpy_exe), "%s", current_scrcpy_exe(b));
+    const char *srv = current_scrcpy_server_path();
+    if (srv != NULL) {
+        (void)snprintf(task->server_path, sizeof(task->server_path), "%s", srv);
+    }
+    (void)snprintf(task->config_path, sizeof(task->config_path), "%s", b->config_path);
+
+    if (kind == TDC_REQ_EXPORT_DIAGNOSTICS && b->controller != NULL) {
+        const TdcStateSnapshot *snap = tdc_controller_snapshot(b->controller);
+        if (snap != NULL) {
+            TdcRedactedDiagnostics red;
+            if (tdc_redaction_build(&snap->diagnostics, &red) == TDC_OK) {
+                size_t needed = 0u;
+                (void)tdc_redaction_encode(&red, NULL, 0u, &needed);
+                if (needed > 0u && needed <= TDC_DIAGNOSTIC_EXPORT_MAX) {
+                    char *buf = (char *)malloc(needed + 1u);
+                    if (buf != NULL) {
+                        size_t out_len = 0u;
+                        if (tdc_redaction_encode(&red, buf, needed + 1u, &out_len) == TDC_OK) {
+                            task->preencoded_export = buf;
+                            task->preencoded_export_len = out_len;
+                        } else {
+                            free(buf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    atomic_fetch_add_explicit(&b->active_workers, 1u, memory_order_acq_rel);
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, worker_thread_entry, task) != 0) {
+        pthread_attr_destroy(&attr);
+        free(task->preencoded_export);
+        tdc_pairing_secret_scrub(task->owned_secret);
+        if (clear_mdns) {
+            atomic_store_explicit(&b->mdns_poll_inflight, false, memory_order_release);
+        }
+        if (clear_devices) {
+            atomic_store_explicit(&b->devices_poll_inflight, false, memory_order_release);
+        }
+        release_op_slot(b, slot);
+        atomic_fetch_sub_explicit(&b->active_workers, 1u, memory_order_release);
+        free(task);
+        return TDC_ERR_INTERNAL;
+    }
+    pthread_attr_destroy(&attr);
+    return TDC_OK;
+}
+
+static void trigger_bg_discovery_poll(TdcLinuxBackend *b)
+{
+    if (b == NULL || b->controller == NULL
+        || atomic_load_explicit(&b->shutting_down, memory_order_acquire)) {
+        return;
+    }
+    const TdcStateSnapshot *snap = tdc_controller_snapshot(b->controller);
+    if (snap == NULL || !snap->operations[TDC_OP_DISCOVERY].active) {
+        return;
+    }
+    if (snap->adb.state != TDC_ADB_GUARD_COMPATIBLE
+        && snap->adb.state != TDC_ADB_GUARD_NO_SERVER) {
+        return;
+    }
+    if (atomic_exchange_explicit(&b->mdns_poll_inflight, true, memory_order_acq_rel)) {
+        return;
+    }
+    TdcOperationToken tok = snap->operations[TDC_OP_DISCOVERY].token;
+    int slot = alloc_op_slot(b, tok);
+    if (slot < 0) {
+        atomic_store_explicit(&b->mdns_poll_inflight, false, memory_order_release);
+        return;
+    }
+    (void)spawn_worker_with_slot(b, slot, TDC_REQ_REFRESH_DISCOVERY, tok,
+                                 NULL, NULL, true, false);
+}
+
+static void trigger_bg_devices_poll(TdcLinuxBackend *b)
+{
+    if (b == NULL || b->controller == NULL
+        || atomic_load_explicit(&b->shutting_down, memory_order_acquire)) {
+        return;
+    }
+    const TdcStateSnapshot *snap = tdc_controller_snapshot(b->controller);
+    if (snap == NULL || !snap->operations[TDC_OP_TRACK_DEVICES].active) {
+        return;
+    }
+    if (snap->adb.state != TDC_ADB_GUARD_COMPATIBLE
+        && snap->adb.state != TDC_ADB_GUARD_NO_SERVER) {
+        return;
+    }
+    if (atomic_exchange_explicit(&b->devices_poll_inflight, true, memory_order_acq_rel)) {
+        return;
+    }
+    TdcOperationToken tok = snap->operations[TDC_OP_TRACK_DEVICES].token;
+    int slot = alloc_op_slot(b, tok);
+    if (slot < 0) {
+        atomic_store_explicit(&b->devices_poll_inflight, false, memory_order_release);
+        return;
+    }
+    (void)spawn_worker_with_slot(b, slot, TDC_REQ_REFRESH_DEVICES, tok,
+                                 NULL, NULL, false, true);
+}
+
+static void check_qr_wait_on_main(TdcLinuxBackend *b)
+{
+    if (b == NULL || b->controller == NULL
+        || atomic_load_explicit(&b->shutting_down, memory_order_acquire)) {
+        return;
+    }
+
+    pthread_mutex_lock(&b->ops_mu);
+    if (!b->qr_active) {
+        pthread_mutex_unlock(&b->ops_mu);
+        return;
+    }
+
+    const TdcStateSnapshot *snap = tdc_controller_snapshot(b->controller);
+    if (snap == NULL || !snap->operations[TDC_OP_PAIR].active
+        || !tdc_operation_token_equal(snap->operations[TDC_OP_PAIR].token, b->qr_token)) {
+        TdcPairingSecret *old_sec = b->qr_secret;
+        int old_slot = b->qr_pair_launched ? -1 : b->qr_op_slot;
+        b->qr_secret = NULL;
+        b->qr_active = false;
+        b->qr_pair_launched = false;
+        b->qr_op_slot = -1;
+        pthread_mutex_unlock(&b->ops_mu);
+        tdc_pairing_secret_scrub(old_sec);
+        if (old_slot >= 0) {
+            release_op_slot(b, old_slot);
+        }
+        return;
+    }
+
+    if (b->qr_pair_launched) {
+        pthread_mutex_unlock(&b->ops_mu);
+        return;
+    }
+
+    uint64_t now_us = tdc_clock_monotonic_ns() / 1000ULL;
+    if (b->qr_expires_at_us != 0u && now_us >= b->qr_expires_at_us) {
+        TdcPairingSecret *old_sec = b->qr_secret;
+        TdcOperationToken tok = b->qr_token;
+        int old_slot = b->qr_op_slot;
+        b->qr_secret = NULL;
+        b->qr_active = false;
+        b->qr_pair_launched = false;
+        b->qr_op_slot = -1;
+        pthread_mutex_unlock(&b->ops_mu);
+        tdc_pairing_secret_scrub(old_sec);
+        if (old_slot >= 0) {
+            release_op_slot(b, old_slot);
+        }
+        TdcEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = TDC_EVENT_PAIR_COMPLETED;
+        ev.origin = TDC_ORIGIN_PAIR_EXECUTOR;
+        ev.token = tok;
+        ev.error = TDC_ERR_TIMEOUT;
+        emit_event_async(b, &ev);
+        return;
+    }
+
+    if (snap->pairing.method == TDC_PAIR_QR
+        && snap->pairing.stage == TDC_PAIR_PAIRING
+        && snap->pairing.pairing_endpoint_id != TDC_ENDPOINT_ID_NONE) {
+        TdcEndpointId ep_id = snap->pairing.pairing_endpoint_id;
+        TdcEndpoint ep;
+        bool found = false;
+        memset(&ep, 0, sizeof(ep));
+        for (size_t i = 0u; i < snap->discovery.count; ++i) {
+            if (snap->discovery.services[i].endpoint_id == ep_id
+                && snap->discovery.services[i].type == TDC_MDNS_SERVICE_PAIRING
+                && snap->discovery.services[i].change == TDC_MDNS_UPSERT) {
+                ep = snap->discovery.services[i].endpoint;
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            TdcPairingSecret *pair_sec = tdc_pairing_secret_take(&b->qr_secret);
+            TdcOperationToken tok = b->qr_token;
+            int slot = b->qr_op_slot;
+            b->qr_pair_launched = true;
+            pthread_mutex_unlock(&b->ops_mu);
+
+            TdcRequestData pdata;
+            memset(&pdata, 0, sizeof(pdata));
+            pdata.pair_code.pairing_endpoint = ep;
+            pdata.pair_code.pairing_endpoint_id = ep_id;
+
+            TdcError err = spawn_worker_with_slot(b, slot, TDC_REQ_PAIR_CODE,
+                                                  tok, &pdata, pair_sec,
+                                                  false, false);
+            if (err != TDC_OK) {
+                pthread_mutex_lock(&b->ops_mu);
+                b->qr_active = false;
+                b->qr_pair_launched = false;
+                b->qr_op_slot = -1;
+                pthread_mutex_unlock(&b->ops_mu);
+
+                TdcEvent ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.kind = TDC_EVENT_PAIR_COMPLETED;
+                ev.origin = TDC_ORIGIN_PAIR_EXECUTOR;
+                ev.token = tok;
+                ev.data.pair_completed.pairing_endpoint_id = ep_id;
+                ev.error = err;
+                emit_event_async(b, &ev);
+            }
+            return;
+        }
+    }
+
+    pthread_mutex_unlock(&b->ops_mu);
+}
+
+static gboolean on_qr_check_idle(gpointer data)
+{
+    TdcLinuxBackend *b = (TdcLinuxBackend *)data;
+    check_qr_wait_on_main(b);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean on_poll_tick(gpointer data)
+{
+    TdcLinuxBackend *b = (TdcLinuxBackend *)data;
+    if (atomic_load_explicit(&b->shutting_down, memory_order_acquire)) {
+        return G_SOURCE_REMOVE;
+    }
+
+    b->poll_tick_count++;
+    check_qr_wait_on_main(b);
+
+    if (b->controller == NULL) {
+        return G_SOURCE_CONTINUE;
+    }
+    const TdcStateSnapshot *snap = tdc_controller_snapshot(b->controller);
+    if (snap == NULL) {
+        return G_SOURCE_CONTINUE;
+    }
+
+    TdcPairStage st = snap->pairing.stage;
+    bool pair_busy = (st == TDC_PAIR_WAITING_FOR_SERVICE
+                      || st == TDC_PAIR_PAIRING
+                      || st == TDC_PAIR_CHECKING_AUTO_CONNECT
+                      || st == TDC_PAIR_CHOOSING_ENDPOINT
+                      || st == TDC_PAIR_CONNECTING
+                      || st == TDC_PAIR_WAITING_FOR_AUTHORIZATION);
+
+    if (pair_busy) {
+        if (st == TDC_PAIR_WAITING_FOR_SERVICE
+            || st == TDC_PAIR_CHECKING_AUTO_CONNECT) {
+            trigger_bg_discovery_poll(b);
+            if ((b->poll_tick_count % 4u) == 0u && b->avahi != NULL) {
+                tdc_avahi_browser_refresh(b->avahi);
+            }
+        }
+        if (st == TDC_PAIR_CHECKING_AUTO_CONNECT
+            || st == TDC_PAIR_WAITING_FOR_AUTHORIZATION) {
+            trigger_bg_devices_poll(b);
+        }
+    } else if ((b->poll_tick_count % 5u) == 0u) {
+        trigger_bg_discovery_poll(b);
+        trigger_bg_devices_poll(b);
+    }
+
+    return G_SOURCE_CONTINUE;
 }
 
 typedef struct TimerFire {
@@ -666,6 +1045,9 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
         pthread_mutex_lock(&b->ops_mu);
         b->discovery_token = request->token;
         pthread_mutex_unlock(&b->ops_mu);
+        if (b->avahi != NULL) {
+            tdc_avahi_browser_refresh(b->avahi);
+        }
     }
 
     if (request->kind == TDC_REQ_STOP_SESSION) {
@@ -814,9 +1196,47 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
     }
 
     if (request->kind == TDC_REQ_PAIR_QR_WAIT) {
-        /* QR wait holds the secret until mDNS discovers matching studio-* pairing service.
-         * For Wave 2 baseline, scrub cleanly if no immediate pairing endpoint is ready. */
-        tdc_pairing_secret_scrub(sec);
+        if (sec == NULL) {
+            return TDC_ERR_INVALID_ARGUMENT;
+        }
+        int slot = alloc_op_slot(b, request->token);
+        if (slot < 0) {
+            tdc_pairing_secret_scrub(sec);
+            return TDC_ERR_CAPACITY;
+        }
+        TdcPairingSecret *old_sec = NULL;
+        int old_slot = -1;
+        pthread_mutex_lock(&b->ops_mu);
+        if (b->qr_active) {
+            old_sec = b->qr_secret;
+            if (!b->qr_pair_launched) {
+                old_slot = b->qr_op_slot;
+            }
+        }
+        b->qr_active = true;
+        b->qr_pair_launched = false;
+        b->qr_token = request->token;
+        (void)snprintf(b->qr_instance, sizeof(b->qr_instance), "%s",
+                       request->data.pair_qr.qr_instance);
+        b->qr_expires_at_us = request->data.pair_qr.expires_at_us;
+        b->qr_secret = sec;
+        b->qr_op_slot = slot;
+        pthread_mutex_unlock(&b->ops_mu);
+
+        tdc_pairing_secret_scrub(old_sec);
+        if (old_slot >= 0) {
+            release_op_slot(b, old_slot);
+        }
+
+        if (b->avahi != NULL) {
+            tdc_avahi_browser_refresh(b->avahi);
+        }
+        trigger_bg_discovery_poll(b);
+
+        GSource *src = g_idle_source_new();
+        g_source_set_callback(src, on_qr_check_idle, b, NULL);
+        g_source_attach(src, b->main_ctx);
+        g_source_unref(src);
         return TDC_OK;
     }
 
@@ -826,71 +1246,27 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
         return TDC_ERR_CAPACITY;
     }
 
-    WorkerTask *task = (WorkerTask *)calloc(1u, sizeof(*task));
-    if (task == NULL) {
-        tdc_pairing_secret_scrub(sec);
-        release_op_slot(b, slot);
-        return TDC_ERR_NO_MEMORY;
-    }
-    task->backend = b;
-    task->op_slot = slot;
-    task->kind = request->kind;
-    task->token = request->token;
-    task->data = request->data;
-    task->owned_secret = sec;
-    task->adb_exe[0] = '\0';
-    (void)snprintf(task->adb_exe, sizeof(task->adb_exe), "%s", current_adb_exe(b));
-    (void)snprintf(task->scrcpy_exe, sizeof(task->scrcpy_exe), "%s", current_scrcpy_exe(b));
-    const char *srv = current_scrcpy_server_path();
-    if (srv != NULL) {
-        (void)snprintf(task->server_path, sizeof(task->server_path), "%s", srv);
-    }
-    (void)snprintf(task->config_path, sizeof(task->config_path), "%s", b->config_path);
-
-    if (request->kind == TDC_REQ_EXPORT_DIAGNOSTICS && b->controller != NULL) {
-        const TdcStateSnapshot *snap = tdc_controller_snapshot(b->controller);
-        if (snap != NULL) {
-            TdcRedactedDiagnostics red;
-            if (tdc_redaction_build(&snap->diagnostics, &red) == TDC_OK) {
-                size_t needed = 0u;
-                (void)tdc_redaction_encode(&red, NULL, 0u, &needed);
-                if (needed > 0u && needed <= TDC_DIAGNOSTIC_EXPORT_MAX) {
-                    char *buf = (char *)malloc(needed + 1u);
-                    if (buf != NULL) {
-                        size_t out_len = 0u;
-                        if (tdc_redaction_encode(&red, buf, needed + 1u, &out_len) == TDC_OK) {
-                            task->preencoded_export = buf;
-                            task->preencoded_export_len = out_len;
-                        } else {
-                            free(buf);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    atomic_fetch_add_explicit(&b->active_workers, 1u, memory_order_acq_rel);
-    pthread_t th;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, &attr, worker_thread_entry, task) != 0) {
-        pthread_attr_destroy(&attr);
-        tdc_pairing_secret_scrub(task->owned_secret);
-        release_op_slot(b, slot);
-        atomic_fetch_sub_explicit(&b->active_workers, 1u, memory_order_release);
-        free(task);
-        return TDC_ERR_INTERNAL;
-    }
-    pthread_attr_destroy(&attr);
-    return TDC_OK;
+    return spawn_worker_with_slot(b, slot, request->kind, request->token,
+                                  &request->data, sec, false, false);
 }
 
 static void linux_cancel(TdcBackend *backend, TdcOperationToken token)
 {
     TdcLinuxBackend *b = as_linux(backend);
+    TdcPairingSecret *old_sec = NULL;
+    int old_slot = -1;
+
     pthread_mutex_lock(&b->ops_mu);
+    if (b->qr_active && tdc_operation_token_equal(b->qr_token, token)) {
+        old_sec = b->qr_secret;
+        b->qr_secret = NULL;
+        if (!b->qr_pair_launched) {
+            old_slot = b->qr_op_slot;
+        }
+        b->qr_active = false;
+        b->qr_pair_launched = false;
+        b->qr_op_slot = -1;
+    }
     for (size_t i = 0u; i < TDC_MAX_INFLIGHT_OPS; ++i) {
         if (b->ops[i].used && tdc_operation_token_equal(b->ops[i].token, token)) {
             b->ops[i].cancel_flag = 1;
@@ -905,6 +1281,11 @@ static void linux_cancel(TdcBackend *backend, TdcOperationToken token)
         }
     }
     pthread_mutex_unlock(&b->ops_mu);
+
+    tdc_pairing_secret_scrub(old_sec);
+    if (old_slot >= 0) {
+        release_op_slot(b, old_slot);
+    }
 }
 
 static void linux_publish_composition(TdcBackend *backend, const TdcComposition *comp)
@@ -976,9 +1357,23 @@ static TdcPreviewMailbox *linux_preview_mailbox(TdcBackend *backend)
 static void linux_shutdown(TdcBackend *backend)
 {
     TdcLinuxBackend *b = as_linux(backend);
+    TdcPairingSecret *old_sec = NULL;
     atomic_store_explicit(&b->shutting_down, true, memory_order_release);
 
+    if (b->poll_source_id != 0u) {
+        GSource *psrc = g_main_context_find_source_by_id(b->main_ctx, b->poll_source_id);
+        if (psrc != NULL) {
+            g_source_destroy(psrc);
+        }
+        b->poll_source_id = 0u;
+    }
+
     pthread_mutex_lock(&b->ops_mu);
+    old_sec = b->qr_secret;
+    b->qr_secret = NULL;
+    b->qr_active = false;
+    b->qr_pair_launched = false;
+    b->qr_op_slot = -1;
     for (size_t i = 0u; i < TDC_MAX_INFLIGHT_OPS; ++i) {
         if (b->ops[i].used) {
             b->ops[i].cancel_flag = 1;
@@ -993,6 +1388,8 @@ static void linux_shutdown(TdcBackend *backend)
         }
     }
     pthread_mutex_unlock(&b->ops_mu);
+
+    tdc_pairing_secret_scrub(old_sec);
 
     if (b->session != NULL) {
         tdc_media_session_stop_and_destroy(b->session);
@@ -1041,6 +1438,9 @@ TdcLinuxBackend *tdc_linux_backend_create(const TdcLinuxBackendOpts *opts)
     b->preview_canvas = (TdcSize){1280u, 720u};
 
     pthread_mutex_init(&b->ops_mu, NULL);
+    b->qr_op_slot = -1;
+    atomic_init(&b->mdns_poll_inflight, false);
+    atomic_init(&b->devices_poll_inflight, false);
     atomic_init(&b->event_seq, 0u);
     atomic_init(&b->shutting_down, false);
     atomic_init(&b->active_workers, 0u);
@@ -1059,6 +1459,11 @@ TdcLinuxBackend *tdc_linux_backend_create(const TdcLinuxBackendOpts *opts)
     if (opts == NULL || opts->enable_avahi) {
         b->avahi = tdc_avahi_browser_create(b->main_ctx, on_avahi_batch, b);
     }
+
+    GSource *psrc = g_timeout_source_new(750u);
+    g_source_set_callback(psrc, on_poll_tick, b, NULL);
+    b->poll_source_id = g_source_attach(psrc, b->main_ctx);
+    g_source_unref(psrc);
 
     return b;
 }

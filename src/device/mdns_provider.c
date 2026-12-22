@@ -11,6 +11,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define TDC_AVAHI_RECORD_TTL_US UINT64_C(60000000)
 
@@ -99,7 +100,9 @@ static void on_service_resolved(AvahiServiceResolver *resolver,
                                            : TDC_ADDRESS_IPV4;
                 copy_bounded(svc->endpoint.host, sizeof(svc->endpoint.host), addr_str);
                 svc->endpoint.ifindex = (interface > 0) ? (uint32_t)interface : 0u;
-                svc->endpoint.scope_id = (address->proto == AVAHI_PROTO_INET6 && interface > 0)
+                bool is_link_local_v6 = (address->proto == AVAHI_PROTO_INET6)
+                                        && (strncasecmp(addr_str, "fe80:", 5u) == 0);
+                svc->endpoint.scope_id = (is_link_local_v6 && interface > 0)
                                              ? (uint32_t)interface
                                              : 0u;
                 svc->endpoint.port = port;
@@ -139,7 +142,7 @@ static void on_browse_event(AvahiServiceBrowser *browser,
                                          name,
                                          type,
                                          domain,
-                                         AVAHI_PROTO_UNSPEC,
+                                         protocol,
                                          (AvahiLookupFlags)0,
                                          on_service_resolved,
                                          prov);
@@ -265,6 +268,14 @@ void tdc_avahi_browser_destroy(TdcAvahiBrowser *provider)
         provider->glib_poll = NULL;
     }
     free(provider);
+}
+
+void tdc_avahi_browser_refresh(TdcAvahiBrowser *provider)
+{
+    if (provider == NULL || !provider->running || provider->client == NULL) {
+        return;
+    }
+    start_browsers(provider);
 }
 
 bool tdc_avahi_browser_is_running(const TdcAvahiBrowser *provider)

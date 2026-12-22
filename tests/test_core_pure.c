@@ -9,6 +9,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,16 +42,49 @@ static void test_adb_parsers_and_correlator(void)
     assert(tdc_adb_parse_endpoint("192.168.1.50:0", 14u, &ep) != TDC_OK);
     assert(tdc_adb_parse_endpoint("192.168.1.50:99999", 18u, &ep) != TDC_OK);
 
-    /* Pair & connect result parsing */
+    /* Endpoint formatting: IPv4, global IPv6 (no %zone), link-local IPv6 (with %ifname) */
+    char formatted[TDC_HOST_MAX + 32u];
+    TdcEndpoint v4_ep;
+    assert(tdc_adb_parse_endpoint("192.168.1.50:41235", 18u, &v4_ep) == TDC_OK);
+    assert(tdc_adb_format_endpoint(&v4_ep, formatted, sizeof(formatted)));
+    assert(strcmp(formatted, "192.168.1.50:41235") == 0);
+
+    unsigned int lo_idx = if_nametoindex("lo");
+    assert(lo_idx > 0u);
+    TdcEndpoint global_v6;
+    assert(tdc_adb_parse_endpoint("[2600:1700:1234::5]:41235", 25u, &global_v6) == TDC_OK);
+    global_v6.scope_id = lo_idx;
+    global_v6.ifindex = lo_idx;
+    assert(tdc_adb_format_endpoint(&global_v6, formatted, sizeof(formatted)));
+    assert(strcmp(formatted, "[2600:1700:1234::5]:41235") == 0);
+
+    TdcEndpoint link_local_v6;
+    assert(tdc_adb_parse_endpoint("[fe80::1]:41235", 15u, &link_local_v6) == TDC_OK);
+    link_local_v6.scope_id = lo_idx;
+    link_local_v6.ifindex = lo_idx;
+    assert(tdc_adb_format_endpoint(&link_local_v6, formatted, sizeof(formatted)));
+    assert(strcmp(formatted, "[fe80::1%lo]:41235") == 0);
+
+    /* Pair & connect result parsing (including combined stdout prompt + stderr error) */
     TdcAdbPairResult pr;
-    const char *ptxt = "Successfully paired to 192.168.1.50:37099 [guid=adb-R5CX9999999-abc123]\n";
+    const char *ptxt =
+        "Enter pairing code: \n"
+        "Successfully paired to 192.168.1.50:37099 [guid=adb-R5CX9999999-abc123]\n";
     assert(tdc_adb_parse_pair(ptxt, strlen(ptxt), &pr) == TDC_OK);
     assert(pr.paired && pr.has_guid);
+    assert(strcmp(pr.guid, "adb-R5CX9999999-abc123") == 0);
+
+    const char *perr_txt =
+        "Enter pairing code: \n"
+        "Failed: Wrong password or connection was dropped.\n";
+    assert(tdc_adb_parse_pair(perr_txt, strlen(perr_txt), &pr) == TDC_ERR_PAIR_FAILED);
 
     TdcAdbConnectResult cr;
     const char *ctxt = "connected to 192.168.1.50:41235\n";
     assert(tdc_adb_parse_connect(ctxt, strlen(ctxt), &cr) == TDC_OK);
     assert(cr.connected && !cr.already_connected);
+    const char *cerr_txt = "failed to connect to 192.168.1.50:41235\n";
+    assert(tdc_adb_parse_connect(cerr_txt, strlen(cerr_txt), &cr) == TDC_ERR_CONNECT_FAILED);
 
     /* mDNS parsing & strict nearby correlation */
     const char *mtxt =

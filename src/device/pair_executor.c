@@ -70,7 +70,24 @@ TdcError tdc_adb_pair_execute(const char *adb_exe,
         return TDC_ERR_TIMEOUT;
     }
 
-    const char *parse_src = (res.stdout_len > 0u) ? out : err;
-    size_t parse_len = (res.stdout_len > 0u) ? res.stdout_len : res.stderr_len;
-    return tdc_adb_parse_pair(parse_src, parse_len, out_result);
+    /* Combine stdout and stderr: `adb pair` writes "Enter pairing code: " to
+     * stdout and often prints failure diagnostics to stderr. */
+    char combined[sizeof(out) + sizeof(err) + 2u];
+    size_t combined_len = 0u;
+    if (res.stdout_len > 0u) {
+        size_t n = (res.stdout_len < sizeof(out)) ? res.stdout_len : (sizeof(out) - 1u);
+        memcpy(combined + combined_len, out, n);
+        combined_len += n;
+    }
+    if (res.stderr_len > 0u) {
+        if (combined_len > 0u && combined[combined_len - 1u] != '\n') {
+            combined[combined_len++] = '\n';
+        }
+        size_t n = (res.stderr_len < sizeof(err)) ? res.stderr_len : (sizeof(err) - 1u);
+        memcpy(combined + combined_len, err, n);
+        combined_len += n;
+    }
+    combined[combined_len] = '\0';
+
+    return tdc_adb_parse_pair(combined, combined_len, out_result);
 }

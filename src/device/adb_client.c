@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -31,8 +32,10 @@ bool tdc_adb_format_endpoint(const TdcEndpoint *ep, char *out, size_t out_cap)
     }
     int n = 0;
     if (ep->family == TDC_ADDRESS_IPV6) {
+        bool is_link_local = (strncasecmp(ep->host, "fe80:", 5u) == 0);
+        uint32_t zone_idx = (ep->scope_id > 0u) ? ep->scope_id : ep->ifindex;
         char ifname[IF_NAMESIZE];
-        if (ep->ifindex > 0u && if_indextoname(ep->ifindex, ifname) != NULL) {
+        if (is_link_local && zone_idx > 0u && if_indextoname(zone_idx, ifname) != NULL) {
             n = snprintf(out, out_cap, "[%s%%%s]:%u", ep->host, ifname, (unsigned)ep->port);
         } else {
             n = snprintf(out, out_cap, "[%s]:%u", ep->host, (unsigned)ep->port);
@@ -332,9 +335,24 @@ TdcError tdc_adb_connect_endpoint(const char *adb_exe,
         return TDC_ERR_TIMEOUT;
     }
 
-    const char *parse_src = (res.stdout_len > 0u) ? out : err;
-    size_t parse_len = (res.stdout_len > 0u) ? res.stdout_len : res.stderr_len;
-    return tdc_adb_parse_connect(parse_src, parse_len, out_result);
+    char combined[sizeof(out) + sizeof(err) + 2u];
+    size_t combined_len = 0u;
+    if (res.stdout_len > 0u) {
+        size_t n = (res.stdout_len < sizeof(out)) ? res.stdout_len : (sizeof(out) - 1u);
+        memcpy(combined + combined_len, out, n);
+        combined_len += n;
+    }
+    if (res.stderr_len > 0u) {
+        if (combined_len > 0u && combined[combined_len - 1u] != '\n') {
+            combined[combined_len++] = '\n';
+        }
+        size_t n = (res.stderr_len < sizeof(err)) ? res.stderr_len : (sizeof(err) - 1u);
+        memcpy(combined + combined_len, err, n);
+        combined_len += n;
+    }
+    combined[combined_len] = '\0';
+
+    return tdc_adb_parse_connect(combined, combined_len, out_result);
 }
 
 TdcError tdc_adb_disconnect_serial(const char *adb_exe,

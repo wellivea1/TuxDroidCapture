@@ -11,6 +11,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+static TdcError noop_qr_consumer(const char *payload, size_t len, void *user_data)
+{
+    (void)user_data;
+    assert(payload != NULL && len > 0u);
+    assert(strncmp(payload, "WIFI:T:ADB;S:studio-", 20u) == 0);
+    return TDC_OK;
+}
+
 static void run_adb_check(TdcController *ctrl, TdcFakeBackend *fb, uint64_t t_us)
 {
     TdcCommand cmd;
@@ -351,6 +359,162 @@ int main(void)
     save_cmd.kind = TDC_CMD_SAVE_CONFIG;
     save_cmd.issued_at_us = 950000ULL;
     assert(tdc_controller_dispatch(ctrl, &save_cmd) == TDC_ERR_CONFIG_READ_ONLY);
+
+    /* 9. QR pairing end-to-end: studio-* pairing -> [guid=adb-*] -> GUID-based
+     * post-pair auto-connect -> mDNS TLS device authorization match. */
+    {
+        TdcFakeBackend qfb;
+        tdc_fake_backend_init(&qfb);
+        TdcController *qctrl = tdc_controller_create(&qfb.base);
+        assert(qctrl != NULL);
+
+        run_adb_check(qctrl, &qfb, 100000ULL);
+
+        /* Start discovery subscription and advertise phone's _adb-tls-connect._tcp. */
+        TdcCommand disc_cmd;
+        memset(&disc_cmd, 0, sizeof(disc_cmd));
+        disc_cmd.kind = TDC_CMD_REFRESH_DISCOVERY;
+        disc_cmd.issued_at_us = 200000ULL;
+        assert(tdc_controller_dispatch(qctrl, &disc_cmd) == TDC_OK);
+        const TdcStateSnapshot *qsnap = tdc_controller_snapshot(qctrl);
+        assert(qsnap->operations[TDC_OP_DISCOVERY].active);
+        TdcOperationToken disc_tok = qsnap->operations[TDC_OP_DISCOVERY].token;
+
+        TdcEvent connect_svc_ev;
+        memset(&connect_svc_ev, 0, sizeof(connect_svc_ev));
+        connect_svc_ev.kind = TDC_EVENT_DISCOVERY_BATCH;
+        connect_svc_ev.origin = TDC_ORIGIN_AVAHI;
+        connect_svc_ev.token = disc_tok;
+        connect_svc_ev.sequence = 1u;
+        connect_svc_ev.observed_at_us = 210000ULL;
+        connect_svc_ev.data.discovery.provider = TDC_MDNS_PROVIDER_AVAHI;
+        connect_svc_ev.data.discovery.count = 1u;
+        TdcMdnsService *csvc = &connect_svc_ev.data.discovery.services[0];
+        csvc->provider = TDC_MDNS_PROVIDER_AVAHI;
+        csvc->type = TDC_MDNS_SERVICE_CONNECT;
+        csvc->change = TDC_MDNS_UPSERT;
+        strcpy(csvc->instance, "adb-pixel10-guid");
+        csvc->endpoint.family = TDC_ADDRESS_IPV4;
+        strcpy(csvc->endpoint.host, "192.168.0.50");
+        csvc->endpoint.port = 41235u;
+        csvc->seen_at_us = 210000ULL;
+        csvc->expires_at_us = 60210000ULL;
+        tdc_fake_backend_emit(&qfb, &connect_svc_ev);
+
+        /* Start QR pairing with studio-* instance (different from adb-* connect instance). */
+        char qr_inst[TDC_QR_INSTANCE_MAX] = {0};
+        TdcPairingSecret *qr_sec = NULL;
+        assert(tdc_pairing_secret_create_qr(qr_inst, noop_qr_consumer, NULL, &qr_sec) == TDC_OK);
+        assert(qr_sec != NULL);
+
+        TdcCommand qr_cmd;
+        memset(&qr_cmd, 0, sizeof(qr_cmd));
+        qr_cmd.kind = TDC_CMD_PAIR_AND_CONNECT;
+        qr_cmd.issued_at_us = 250000ULL;
+        qr_cmd.data.pair.method = TDC_PAIR_QR;
+        strcpy(qr_cmd.data.pair.qr_instance, qr_inst);
+        qr_cmd.data.pair.secret = &qr_sec;
+        assert(tdc_controller_dispatch(qctrl, &qr_cmd) == TDC_OK);
+        assert(qr_sec == NULL); /* Consumed by backend */
+
+        qsnap = tdc_controller_snapshot(qctrl);
+        assert(qsnap->pairing.stage == TDC_PAIR_WAITING_FOR_SERVICE);
+        assert(qsnap->operations[TDC_OP_PAIR].active);
+        TdcOperationToken pair_tok = qsnap->operations[TDC_OP_PAIR].token;
+        const TdcFakeSubmittedRequest *qr_req = tdc_fake_backend_last_request(&qfb);
+        assert(qr_req != NULL && qr_req->kind == TDC_REQ_PAIR_QR_WAIT);
+
+        /* Phone scans QR and advertises _adb-tls-pairing._tcp with matching studio-* instance. */
+        TdcEvent pair_svc_ev;
+        memset(&pair_svc_ev, 0, sizeof(pair_svc_ev));
+        pair_svc_ev.kind = TDC_EVENT_DISCOVERY_BATCH;
+        pair_svc_ev.origin = TDC_ORIGIN_AVAHI;
+        pair_svc_ev.token = disc_tok;
+        pair_svc_ev.sequence = 2u;
+        pair_svc_ev.observed_at_us = 300000ULL;
+        pair_svc_ev.data.discovery.provider = TDC_MDNS_PROVIDER_AVAHI;
+        pair_svc_ev.data.discovery.count = 1u;
+        TdcMdnsService *psvc = &pair_svc_ev.data.discovery.services[0];
+        psvc->provider = TDC_MDNS_PROVIDER_AVAHI;
+        psvc->type = TDC_MDNS_SERVICE_PAIRING;
+        psvc->change = TDC_MDNS_UPSERT;
+        strcpy(psvc->instance, qr_inst);
+        psvc->endpoint.family = TDC_ADDRESS_IPV4;
+        strcpy(psvc->endpoint.host, "192.168.0.50");
+        psvc->endpoint.port = 37123u;
+        psvc->seen_at_us = 300000ULL;
+        psvc->expires_at_us = 60300000ULL;
+        tdc_fake_backend_emit(&qfb, &pair_svc_ev);
+
+        qsnap = tdc_controller_snapshot(qctrl);
+        assert(qsnap->pairing.stage == TDC_PAIR_PAIRING);
+        assert(qsnap->pairing.pairing_endpoint_id != TDC_ENDPOINT_ID_NONE);
+
+        /* Pairing succeeds with [guid=adb-pixel10-guid]: MUST auto-connect via GUID match! */
+        tdc_fake_backend_reset_log(&qfb);
+        TdcEvent paired_ev;
+        memset(&paired_ev, 0, sizeof(paired_ev));
+        paired_ev.kind = TDC_EVENT_PAIR_COMPLETED;
+        paired_ev.origin = TDC_ORIGIN_PAIR_EXECUTOR;
+        paired_ev.token = pair_tok;
+        paired_ev.sequence = 1u;
+        paired_ev.observed_at_us = 350000ULL;
+        paired_ev.data.pair_completed.pairing_endpoint_id = qsnap->pairing.pairing_endpoint_id;
+        paired_ev.data.pair_completed.result.paired = true;
+        paired_ev.data.pair_completed.result.has_guid = true;
+        strcpy(paired_ev.data.pair_completed.result.guid, "adb-pixel10-guid");
+        tdc_fake_backend_emit(&qfb, &paired_ev);
+
+        qsnap = tdc_controller_snapshot(qctrl);
+        assert(qsnap->pairing.stage == TDC_PAIR_CONNECTING);
+        assert(qsnap->operations[TDC_OP_CONNECT].active);
+        const TdcFakeSubmittedRequest *conn_req = tdc_fake_backend_last_request(&qfb);
+        assert(conn_req != NULL && conn_req->kind == TDC_REQ_CONNECT);
+
+        /* Connect succeeds -> wait for authorization -> mDNS TLS device appears! */
+        TdcEvent conn_ev;
+        memset(&conn_ev, 0, sizeof(conn_ev));
+        conn_ev.kind = TDC_EVENT_CONNECT_COMPLETED;
+        conn_ev.origin = TDC_ORIGIN_PAIR_EXECUTOR;
+        conn_ev.token = qsnap->operations[TDC_OP_CONNECT].token;
+        conn_ev.sequence = 1u;
+        conn_ev.observed_at_us = 400000ULL;
+        conn_ev.data.connect_completed.connect_endpoint_id = qsnap->pairing.connect_endpoint_id;
+        conn_ev.data.connect_completed.result.connected = true;
+        conn_ev.data.connect_completed.result.has_endpoint = true;
+        conn_ev.data.connect_completed.result.endpoint.family = TDC_ADDRESS_IPV4;
+        strcpy(conn_ev.data.connect_completed.result.endpoint.host, "192.168.0.50");
+        conn_ev.data.connect_completed.result.endpoint.port = 41235u;
+        tdc_fake_backend_emit(&qfb, &conn_ev);
+
+        qsnap = tdc_controller_snapshot(qctrl);
+        assert(qsnap->pairing.stage == TDC_PAIR_WAITING_FOR_AUTHORIZATION);
+        assert(qsnap->operations[TDC_OP_TRACK_DEVICES].active);
+
+        TdcEvent dev_ev;
+        memset(&dev_ev, 0, sizeof(dev_ev));
+        dev_ev.kind = TDC_EVENT_DEVICE_INVENTORY;
+        dev_ev.origin = TDC_ORIGIN_ADB_TRACKER;
+        dev_ev.token = qsnap->operations[TDC_OP_TRACK_DEVICES].token;
+        dev_ev.sequence = 1u;
+        dev_ev.observed_at_us = 450000ULL;
+        dev_ev.data.inventory.count = 1u;
+        TdcDevice *wd = &dev_ev.data.inventory.devices[0];
+        wd->transport.kind = TDC_TRANSPORT_WIFI;
+        strcpy(wd->transport.serial, "adb-pixel10-guid._adb-tls-connect._tcp");
+        strcpy(wd->adb_guid, "adb-pixel10-guid");
+        strcpy(wd->model, "Pixel_10_Pro_XL");
+        wd->has_endpoint = false;
+        wd->state = TDC_DEV_AUTHORIZED;
+        tdc_fake_backend_emit(&qfb, &dev_ev);
+
+        qsnap = tdc_controller_snapshot(qctrl);
+        assert(qsnap->pairing.stage == TDC_PAIR_COMPLETED);
+        assert(qsnap->has_selection);
+
+        tdc_controller_destroy(qctrl);
+        tdc_fake_backend_destroy(&qfb);
+    }
 
     tdc_controller_destroy(ctrl);
     tdc_fake_backend_destroy(&fb);

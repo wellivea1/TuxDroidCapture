@@ -30,6 +30,8 @@ TdcAvahiBrowser *tdc_avahi_browser_create(GMainContext *context,
 
 void tdc_avahi_browser_destroy(TdcAvahiBrowser *browser);
 
+void tdc_avahi_browser_refresh(TdcAvahiBrowser *browser);
+
 bool tdc_avahi_browser_is_running(const TdcAvahiBrowser *browser);
 
 #endif /* TDC_MDNS_PROVIDER_H */

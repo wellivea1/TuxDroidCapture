@@ -36,9 +36,9 @@ Make sure your phone and Linux PC are on the same local network, then open the *
 
 1. On your Android phone, open **Developer options → Wireless debugging** and toggle it **On**.
 2. Choose whichever pairing method you prefer:
-   - **Pair with QR (recommended):** Click **Pair with QR** in TuxDroid Capture, then tap **Pair device with QR code** on your phone and scan the code shown in the popover.
+   - **Pair with QR (recommended):** Click **Pair with QR** in TuxDroid Capture, then on your phone open **Developer options → Wireless debugging → Pair device with QR code** (do not use the regular Camera app) and scan the code shown in the popover.
    - **6-digit pairing code:** Tap **Pair device with pairing code** on your phone. Your phone appears automatically under **Nearby wireless phones**—enter the 6-digit code inline and click **Pair & Connect**.
-   - **Manual IP & port:** Expand **Manual wireless connect** if mDNS discovery is blocked on your network.
+   - **Manual IP & port:** Expand **Manual IP:port** if mDNS discovery is blocked on your network.
 
 > [!TIP]
 > Pairing credentials are held in memory only while pairing runs—they are never written to logs, command lines, or config files.

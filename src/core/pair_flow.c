@@ -288,6 +288,9 @@ static TdcError authorized_match(const TdcController *controller,
     const TdcStateSnapshot *state = &controller->state;
     const TdcWirelessContext *wireless = &controller->wireless;
     bool found = false;
+    bool mdns_fallback_found = false;
+    bool mdns_fallback_ambiguous = false;
+    size_t mdns_fallback_index = 0;
     bool conflict = false;
     size_t i;
 
@@ -296,6 +299,7 @@ static TdcError authorized_match(const TdcController *controller,
         bool endpoint_match;
         bool guid_match;
         bool identity_match;
+        bool is_mdns_fallback = false;
 
         if (device->transport.kind != TDC_TRANSPORT_WIFI
             || device->state != TDC_DEV_AUTHORIZED) {
@@ -315,7 +319,11 @@ static TdcError authorized_match(const TdcController *controller,
 
         if (wireless->has_connect_endpoint) {
             if (!endpoint_match) {
-                continue;
+                if (!device->has_endpoint && (guid_match || identity_match)) {
+                    is_mdns_fallback = true;
+                } else {
+                    continue;
+                }
             }
         } else if (!guid_match && !identity_match) {
             continue;
@@ -328,6 +336,15 @@ static TdcError authorized_match(const TdcController *controller,
             conflict = true;
             continue;
         }
+        if (is_mdns_fallback) {
+            if (mdns_fallback_found) {
+                mdns_fallback_ambiguous = true;
+            } else {
+                mdns_fallback_found = true;
+                mdns_fallback_index = i;
+            }
+            continue;
+        }
         if (found) {
             return TDC_ERR_AMBIGUOUS;
         }
@@ -338,7 +355,17 @@ static TdcError authorized_match(const TdcController *controller,
     if (conflict) {
         return TDC_ERR_IDENTITY_MISMATCH;
     }
-    return found ? TDC_OK : TDC_ERR_NOT_FOUND;
+    if (found) {
+        return TDC_OK;
+    }
+    if (mdns_fallback_ambiguous) {
+        return TDC_ERR_AMBIGUOUS;
+    }
+    if (mdns_fallback_found) {
+        *out_index = mdns_fallback_index;
+        return TDC_OK;
+    }
+    return TDC_ERR_NOT_FOUND;
 }
 
 static TdcError check_authorization(TdcController *controller)
@@ -482,18 +509,61 @@ static TdcError current_phone(TdcController *controller,
     if (progress->pairing_endpoint_id != TDC_ENDPOINT_ID_NONE) {
         error = find_phone(state, TDC_NEARBY_ID_NONE,
                            progress->pairing_endpoint_id,
-                           TDC_ENDPOINT_ID_NONE, out_phone);
-        if (error != TDC_ERR_NOT_FOUND) {
+                           TDC_ENDPOINT_ID_NONE, &found);
+        if (error == TDC_OK && found->connect.count != 0) {
+            *out_phone = found;
+            return TDC_OK;
+        }
+        if (error != TDC_OK && error != TDC_ERR_NOT_FOUND) {
             return error;
         }
     }
-    if (progress->nearby_id != TDC_NEARBY_ID_NONE) {
+    if (found == NULL && progress->nearby_id != TDC_NEARBY_ID_NONE) {
         error = find_phone(state, progress->nearby_id,
                            TDC_ENDPOINT_ID_NONE, TDC_ENDPOINT_ID_NONE,
-                           out_phone);
-        if (error != TDC_ERR_NOT_FOUND) {
+                           &found);
+        if (error == TDC_OK && found->connect.count != 0) {
+            *out_phone = found;
+            return TDC_OK;
+        }
+        if (error != TDC_OK && error != TDC_ERR_NOT_FOUND) {
             return error;
         }
+    }
+    if (wireless->guid[0] != '\0') {
+        const TdcNearbyPhone *guid_phone = NULL;
+
+        for (i = 0; i < state->discovery.count; ++i) {
+            const TdcMdnsService *svc = &state->discovery.services[i];
+            const TdcNearbyPhone *candidate = NULL;
+
+            if (svc->type != TDC_MDNS_SERVICE_CONNECT
+                || svc->change != TDC_MDNS_UPSERT
+                || svc->expires_at_us <= controller->now_us
+                || strcmp(svc->instance, wireless->guid) != 0) {
+                continue;
+            }
+            error = find_phone(state, TDC_NEARBY_ID_NONE,
+                               TDC_ENDPOINT_ID_NONE, svc->endpoint_id,
+                               &candidate);
+            if (error == TDC_ERR_AMBIGUOUS) {
+                return TDC_ERR_AMBIGUOUS;
+            }
+            if (error == TDC_OK) {
+                if (guid_phone != NULL && guid_phone != candidate) {
+                    return TDC_ERR_AMBIGUOUS;
+                }
+                guid_phone = candidate;
+            }
+        }
+        if (guid_phone != NULL) {
+            *out_phone = guid_phone;
+            return TDC_OK;
+        }
+    }
+    if (found != NULL) {
+        *out_phone = found;
+        return TDC_OK;
     }
     if (!wireless->identity_verified) {
         return TDC_ERR_NOT_FOUND;

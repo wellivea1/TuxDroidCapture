@@ -662,8 +662,9 @@ static QrSession *qr_new(TdcUiApp *app)
     gtk_widget_set_size_request(box, 276, -1);
 
     instructions = devices_note(
-        "On your phone, open Developer options → Wireless debugging → "
-        "Pair device with QR code.");
+        "On your phone, open Settings → Developer options → Wireless "
+        "debugging → Pair device with QR code (do not use the regular "
+        "Camera app).");
     gtk_label_set_max_width_chars(GTK_LABEL(instructions), 36);
     gtk_label_set_max_width_chars(qr->status, 36);
     gtk_widget_set_halign(qr->image, GTK_ALIGN_CENTER);
@@ -1686,8 +1687,9 @@ G_GNUC_INTERNAL GtkWidget *tdc_ui_wireless_new(TdcUiApp *app, GtkBox *actions)
     wireless->root = root;
     wireless->list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     wireless->empty = devices_note(
-        "No wireless phones found. Enable Wireless debugging on your phone "
-        "and connect both devices to the same network.");
+        "No wireless phones found. Enable Wireless debugging on the same "
+        "network (allow mDNS / UDP 5353 in your firewall), or use Manual "
+        "IP:port below.");
     wireless->progress = progress;
     wireless->progress_text = GTK_LABEL(devices_note(""));
     wireless->cancel = devices_button("Cancel");

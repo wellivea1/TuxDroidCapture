@@ -16,9 +16,23 @@ Most connection or device issues can be diagnosed directly inside the app using 
 ## Wireless phone does not appear automatically
 
 - **Same network:** Confirm both your Linux desktop and Android phone are on the same LAN/Wi-Fi subnet (guest Wi-Fi networks often block device-to-device traffic).
-- **Avahi / mDNS:** TuxDroid Capture uses Avahi and ADB mDNS for automatic nearby discovery. Check that `avahi-daemon` is running and UDP port `5353` is allowed in your firewall.
+- **Avahi / mDNS firewall:** TuxDroid Capture uses Avahi and ADB mDNS for automatic nearby discovery. Check that `avahi-daemon` is running and UDP port `5353` (`mdns`) is allowed on your active firewall zone. On openSUSE / Fedora (`firewalld`):
+  ```bash
+  sudo firewall-cmd --add-service=mdns --permanent && sudo firewall-cmd --reload
+  ```
 - **Firewall for pairing & connect:** Android Wireless Debugging uses dynamic high TCP ports on your local network.
-- **Fallback:** Use **Devices → Manual wireless connect** to enter the IP address and port shown on your phone's **Wireless debugging** screen directly.
+- **ADB daemon ownership:** Make sure the `adb` server is running under your normal desktop user (not `root`), otherwise `adb` looks in `/root/.android/adbkey` instead of `~/.android/adbkey`. To reset it:
+  ```bash
+  sudo adb kill-server && adb start-server
+  ```
+- **Fallback:** Use **Devices → Manual IP:port** to enter the IP address and port shown on your phone's **Wireless debugging** screen directly.
+
+---
+
+## Phone says *"QR code contains incorrect Wi-Fi password"*
+
+- **Use the Developer Options QR scanner, not the regular Camera app:** Android's Wireless Debugging QR codes use the `WIFI:T:ADB;...` format. Scanning them with the regular Camera app or Quick Settings QR tile triggers Android's Wi-Fi network joiner, which displays *"QR code contains incorrect Wi-Fi password"* (notably on Google Pixel phones).
+- On your phone, open **Settings → System → Developer options → Wireless debugging → Pair device with QR code** and scan the QR code from that screen instead.
 
 ---
 
