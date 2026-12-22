@@ -401,7 +401,7 @@ The five tabs appear in this order.
 4. Settings
 5. Diagnostics
 
-The original four pages retain their Ctrl shortcuts. Mixer uses Ctrl+5. It has a scene toolbar, a list of input channels and a separate column for output gain, limiting and A/V sync. The Agent access menu controls remembered permissions and the optional session timer.
+The original four pages retain their Ctrl shortcuts. Mixer uses Ctrl+5. It has a scene toolbar, a list of input channels and a separate column for output gain, limiting and A/V sync. Input meters run for every connected source, whether or not capture is live, a receiver is connected or the channel is muted. A muted channel uses the muted tone. The Agent access menu controls remembered permissions and the optional session timer.
 
 The selected tab uses the blue accent background and white text.
 
@@ -1835,7 +1835,17 @@ The action band displays:
 
 No confirmation dialog appears for an ordinary accepted source property change.
 
-When capture is stopped, save the valid profile without starting any session.
+When capture is stopped, keep the valid profile as the draft without starting any session.
+
+### Unsaved changes
+
+A changed setting applies at the time given above. It reaches `config.toml` only through an explicit save.
+
+- While saved settings differ from the current ones, the Capture inspector shows a footer with **Unsaved changes** and a primary **Save settings** button. It stays outside the scrolled area and is hidden otherwise.
+- Selecting a phone automatically is not a change.
+- Closing the window with unsaved settings or mixer scenes opens a modal prompt in the application theme, with **Cancel**, **Discard** and **Save**. **Save** is the default. Escape cancels.
+- The window closes only after the save succeeds. A failed save keeps it open and shows the reason.
+- With a write-protected configuration the prompt offers only **Cancel** and **Discard**.
 
 ### Reconfiguration failure
 

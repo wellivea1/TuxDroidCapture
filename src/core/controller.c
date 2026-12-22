@@ -1200,7 +1200,8 @@ static void restore_selection(TdcController *controller,
     publish_composition(controller, &composition);
 }
 
-TdcError tdc_core_select(TdcController *controller, size_t index)
+static TdcError select_device(TdcController *controller, size_t index,
+                              bool user_choice)
 {
     TdcStateSnapshot *state = &controller->state;
     const TdcDevice *device;
@@ -1233,9 +1234,18 @@ TdcError tdc_core_select(TdcController *controller, size_t index)
                                     &device->identity))) {
         state->config.has_last_selected_device = true;
         state->config.last_selected_device = device->identity;
-        config_changed(state);
+        /* Automatic selection is not an edit the user has to save. The next
+         * save still records it. */
+        if (user_choice) {
+            config_changed(state);
+        }
     }
     return TDC_OK;
+}
+
+TdcError tdc_core_select(TdcController *controller, size_t index)
+{
+    return select_device(controller, index, true);
 }
 
 static void auto_select(TdcController *controller)
@@ -1245,6 +1255,8 @@ static void auto_select(TdcController *controller)
     size_t authorized_index = 0;
     size_t preferred_count = 0;
     size_t preferred_index = 0;
+    size_t usb_count = 0;
+    size_t usb_index = 0;
     size_t i;
 
     if (state->has_selection || session_busy(state)
@@ -1267,13 +1279,20 @@ static void auto_select(TdcController *controller)
                                    &device->identity)) {
             ++preferred_count;
             preferred_index = i;
+            if (device->transport.kind == TDC_TRANSPORT_USB) {
+                ++usb_count;
+                usb_index = i;
+            }
         }
     }
 
     if (preferred_count == 1) {
-        (void)tdc_core_select(controller, preferred_index);
+        (void)select_device(controller, preferred_index, false);
+    } else if (usb_count == 1) {
+        /* The same phone over USB and Wi-Fi. Prefer the cable. */
+        (void)select_device(controller, usb_index, false);
     } else if (preferred_count == 0 && authorized_count == 1) {
-        (void)tdc_core_select(controller, authorized_index);
+        (void)select_device(controller, authorized_index, false);
     }
 }
 
@@ -1462,7 +1481,7 @@ static TdcError inventory_arrived(TdcController *controller,
                         rebound->transport.transport_incarnation =
                             tdc_core_next(previous.transport.transport_incarnation);
                     }
-                    (void)tdc_core_select(controller, index);
+                    (void)select_device(controller, index, false);
                 }
             }
         } else {

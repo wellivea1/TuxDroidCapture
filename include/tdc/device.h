@@ -257,6 +257,12 @@ TdcError tdc_adb_parse_devices(const char text[],
                                size_t length,
                                TdcDeviceList *out_devices);
 
+/* Parses `getprop ro.serialno`. Placeholder serials shared between phones are
+ * rejected, because the result identifies one phone's saved settings. */
+TdcError tdc_adb_parse_hardware_serial(const char text[],
+                                       size_t length,
+                                       TdcDeviceId *out_identity);
+
 TdcError tdc_adb_parse_mdns(const char text[],
                             size_t length,
                             uint64_t now_us,

@@ -57,7 +57,8 @@ TdcTimingCsv *tdc_timing_csv_open(const char *directory)
     csv->capture_fp = open_csv_with_header(
         directory, "capture.csv",
         "session,frame,packet_ms,decode_start_ms,decode_end_ms,convert_end_ms,"
-        "publish_ms,source_gap_ms,queue_dropped,queue_late\n");
+        "publish_ms,source_gap_ms,queue_dropped,queue_late,"
+        "source_pts_ms,target_ms,queued\n");
     csv->preview_fp = open_csv_with_header(
         directory, "preview.csv",
         "session,frame,ok,copy_start_ms,copy_end_ms,present_start_ms,present_end_ms\n");
@@ -109,7 +110,7 @@ bool tdc_timing_csv_write_capture(TdcTimingCsv *csv, const TdcCaptureTimingRow *
         int n;
         if (isfinite(row->source_gap_ms)) {
             n = fprintf(csv->capture_fp,
-                        "%llu,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%llu\n",
+                        "%llu,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%llu,%.3f,%.3f,%llu\n",
                         (unsigned long long)row->session,
                         (unsigned long long)row->frame,
                         row->packet_ms,
@@ -119,10 +120,12 @@ bool tdc_timing_csv_write_capture(TdcTimingCsv *csv, const TdcCaptureTimingRow *
                         row->publish_ms,
                         row->source_gap_ms,
                         (unsigned long long)row->queue_dropped,
-                        (unsigned long long)row->queue_late);
+                        (unsigned long long)row->queue_late,
+                        row->source_pts_ms, row->target_ms,
+                        (unsigned long long)row->queued);
         } else {
             n = fprintf(csv->capture_fp,
-                        "%llu,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,,%llu,%llu\n",
+                        "%llu,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,,%llu,%llu,%.3f,%.3f,%llu\n",
                         (unsigned long long)row->session,
                         (unsigned long long)row->frame,
                         row->packet_ms,
@@ -131,7 +134,9 @@ bool tdc_timing_csv_write_capture(TdcTimingCsv *csv, const TdcCaptureTimingRow *
                         row->convert_end_ms,
                         row->publish_ms,
                         (unsigned long long)row->queue_dropped,
-                        (unsigned long long)row->queue_late);
+                        (unsigned long long)row->queue_late,
+                        row->source_pts_ms, row->target_ms,
+                        (unsigned long long)row->queued);
         }
         if (n > 0) {
             csv->rows++;

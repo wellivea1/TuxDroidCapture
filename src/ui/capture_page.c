@@ -27,6 +27,9 @@ typedef struct CapturePage {
     GtkWidget *restart_badge;
     GtkWidget *next_badge;
     GtkWidget *invalid_badge;
+    GtkWidget *save_footer;
+    GtkLabel *save_status;
+    GtkWidget *save;
     GtkWidget *fields[TDC_SETTING_COUNT];
 
     TdcCameraRef cameras[TDC_MAX_CAMERAS + 2u];
@@ -753,6 +756,43 @@ static GtkWidget *capture_build_toolbar(CapturePage *page)
     return toolbar;
 }
 
+static void capture_save_clicked(GtkButton *button, gpointer user_data)
+{
+    CapturePage *page = user_data;
+
+    (void)button;
+    tdc_ui_save_settings(page->app);
+}
+
+/* The Settings page footer, shown below the inspector while a change is unsaved.
+ * Only the inspector scroller gives up height, so the preview never moves. */
+static GtkWidget *capture_build_save(CapturePage *page)
+{
+    GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *status = capture_label("");
+
+    gtk_widget_add_css_class(footer, "td-page-footer");
+    gtk_widget_set_vexpand(footer, FALSE);
+    gtk_widget_set_visible(footer, FALSE);
+
+    gtk_widget_set_hexpand(status, TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(status), PANGO_ELLIPSIZE_END);
+    page->save_footer = footer;
+    page->save_status = GTK_LABEL(status);
+
+    page->save = gtk_button_new_with_label("Save settings");
+    gtk_widget_add_css_class(page->save, "suggested-action");
+    gtk_widget_set_valign(page->save, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(
+        page->save, "Keep these settings for the next time you open the app.");
+    g_signal_connect(page->save, "clicked",
+                     G_CALLBACK(capture_save_clicked), page);
+
+    gtk_box_append(GTK_BOX(footer), status);
+    gtk_box_append(GTK_BOX(footer), page->save);
+    return footer;
+}
+
 /*
  * Responsive Capture workspace container:
  *  - Preview visible: allocates inspector = clamp(round(w*0.30/8)*8, 288, 360)
@@ -936,6 +976,7 @@ GtkWidget *tdc_ui_capture_page_create(TdcUiApp *app)
         g_object_new(tdc_capture_workspace_get_type(), NULL);
     GtkWidget *scroll = gtk_scrolled_window_new();
     GtkWidget *inspector = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
     page->app = app;
     page->workspace = GTK_WIDGET(ws);
@@ -972,8 +1013,11 @@ GtkWidget *tdc_ui_capture_page_create(TdcUiApp *app)
 
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), inspector);
 
+    gtk_box_append(GTK_BOX(column), scroll);
+    gtk_box_append(GTK_BOX(column), capture_build_save(page));
+
     ws->preview = app->preview_widget;
-    ws->inspector = scroll;
+    ws->inspector = column;
     gtk_widget_set_parent(ws->preview, GTK_WIDGET(ws));
     gtk_widget_set_parent(ws->inspector, GTK_WIDGET(ws));
 
@@ -1371,6 +1415,30 @@ static void capture_sync_meter(CapturePage *page,
                                     : TDC_TONE_NEUTRAL);
 }
 
+static void capture_sync_save(CapturePage *page,
+                              const TdcStateSnapshot *snap,
+                              const TdcPresentation *pres)
+{
+    const TdcConfigState *config = &snap->config_state;
+    bool visible = config->dirty || config->save_in_progress;
+    TdcStatusTone tone;
+    const char *text = tdc_ui_save_status(snap, pres, &tone);
+
+    if (visible && g_strcmp0(gtk_label_get_text(page->save_status), text) != 0) {
+        gtk_label_set_text(page->save_status, text);
+        gtk_widget_set_tooltip_text(GTK_WIDGET(page->save_status), text);
+    }
+    tdc_ui_set_tone(GTK_WIDGET(page->save_status), tone);
+
+    if (!visible && gtk_widget_has_focus(page->save)) {
+        /* Hiding the focused button would drop keyboard focus. */
+        gtk_widget_grab_focus(page->app->device_chooser);
+    }
+    gtk_widget_set_sensitive(page->save, !pres->config_write_protected
+                             && !config->save_in_progress);
+    gtk_widget_set_visible(page->save_footer, visible);
+}
+
 static const char *capture_field_name(TdcSetting setting)
 {
     switch (setting) {
@@ -1581,6 +1649,8 @@ void tdc_ui_capture_page_sync(TdcUiApp *app,
     } else {
         gtk_widget_remove_css_class(page->dimensions, "error");
     }
+
+    capture_sync_save(page, snap, pres);
 
     app->syncing = was_syncing;
 }

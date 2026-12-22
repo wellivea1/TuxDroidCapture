@@ -39,6 +39,12 @@ int main(void) {
     TdcPreviewFrame *got = tdc_preview_mailbox_acquire(mb, (TdcPreviewToken){1u, 1u, 1u, 1u});
     assert(got != NULL && tdc_preview_frame_desc(got)->frame_sequence == 1u);
     assert(tdc_preview_mailbox_acquire(mb, (TdcPreviewToken){1u, 2u, 1u, 1u}) == NULL);
+    assert(tdc_preview_mailbox_acquire(mb, (TdcPreviewToken){1u, 1u, 1u, 2u}) == NULL);
+    tdc_preview_frame_unref(got);
+
+    /* A zoom step does not make the frame stale. */
+    got = tdc_preview_mailbox_acquire(mb, (TdcPreviewToken){1u, 1u, 2u, 1u});
+    assert(got != NULL);
     tdc_preview_frame_unref(got);
     assert(releases == 0);
 

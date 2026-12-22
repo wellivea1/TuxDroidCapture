@@ -138,6 +138,15 @@ static inline bool tdc_preview_token_equal(TdcPreviewToken a, TdcPreviewToken b)
         && a.preview_vis_gen == b.preview_vis_gen;
 }
 
+/* A frame composed before the latest zoom, pan or rotation still belongs to the
+ * same picture. Only a different session, stream or visibility makes it stale. */
+static inline bool tdc_preview_token_same_stream(TdcPreviewToken a, TdcPreviewToken b)
+{
+    return a.session_gen == b.session_gen
+        && a.video_epoch == b.video_epoch
+        && a.preview_vis_gen == b.preview_vis_gen;
+}
+
 static inline bool tdc_output_token_equal(TdcOutputToken a, TdcOutputToken b)
 {
     return a.session_gen == b.session_gen

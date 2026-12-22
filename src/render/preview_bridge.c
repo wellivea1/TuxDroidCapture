@@ -167,7 +167,7 @@ TdcPreviewFrame *tdc_preview_mailbox_acquire(TdcPreviewMailbox *mailbox,
     pthread_mutex_lock(&mailbox->lock);
     if (mailbox->latest != NULL
         && token_passes_fence(mailbox, mailbox->latest->desc.token)
-        && tdc_preview_token_equal(mailbox->latest->desc.token, expected_token)) {
+        && tdc_preview_token_same_stream(mailbox->latest->desc.token, expected_token)) {
         out = tdc_preview_frame_ref(mailbox->latest);
     }
     pthread_mutex_unlock(&mailbox->lock);

@@ -1,6 +1,7 @@
 """Run only in a separate PipeWire daemon, D-Bus session and temporary config."""
 
 import base64
+import ctypes as ct
 import json
 import os
 import select
@@ -10,6 +11,7 @@ import time
 from pathlib import Path
 
 import mixer
+import native
 from gi.repository import GLib
 
 ctx = GLib.MainContext.default()
@@ -50,6 +52,73 @@ def call(tool, fail=False, revoke=False, **args):
     print(tool, header, flush=True)
     assert bool(result.get("isError")) == fail, header
     return header, result["content"][1:]
+
+
+test_live = native.bind("test_live", None, ct.c_int)
+test_unsaved = native.bind("test_unsaved", ct.c_int)
+
+
+def until(condition, seconds=6):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, (mixer.engine.status, mixer.engine.meters)
+        pump()
+
+
+def check_profiles():
+    """Only a card that is entirely off is offered, recording-only if possible."""
+
+    def entry(index, name, priority, *kinds, available="yes"):
+        classes = [len(kinds), *([k, 1, "card.profile.devices", [0]] for k in kinds)]
+        return dict(
+            index=index, name=name, priority=priority, available=available, classes=classes
+        )
+
+    off = entry(0, "off", 0)
+    pro = entry(1, "pro-audio", 1, "Audio/Source", "Audio/Sink")
+    both = entry(2, "output+input", 90, "Audio/Sink", "Audio/Source")
+    mic = entry(3, "input", 65, "Audio/Source")
+    out = entry(4, "output", 99, "Audio/Sink")
+    pick = lambda active, *others: native.input_profile(
+        {"Profile": [active], "EnumProfile": [off, *others]}
+    )
+    assert pick(off, pro) == 1
+    assert pick(off, pro, both, mic, out) == 3
+    assert pick(off, pro, both, dict(mic, available="no")) == 2
+    assert pick(off, out) is None and pick(off) is None
+    assert pick(out, both, mic) is None  # In use. Leave the user's choice alone.
+    assert native.input_profile({}) is None
+
+
+def check_meters():
+    """No application records here. A connected source shows its level regardless."""
+    engine = mixer.engine
+    # A −12 dBFS tone through −6 dB of gain.
+    arriving = lambda: abs(max(engine.meters["roland"]) + 18) < 1
+    until(lambda: arriving() and abs(max(engine.levels["mix"]) + 18) < 1)
+    assert engine.status == {"roland": "connected"}
+    route = engine.attached[0]
+
+    call("mixer", op="update", name="Sound check", mix={"inputs": {"roland": {"muted": True}}})
+    until(lambda: max(engine.levels["mix"]) < -80)
+    until(arriving)
+    assert max(engine.levels["roland"]) < -80  # Agents never see a muted input.
+
+    test_live(0)
+    until(lambda: not native.snapshot()[0])
+    until(arriving)
+    assert engine.attached[0] == route  # Neither mute nor stop drops the device.
+    test_live(1)
+    call("mixer", op="update", name="Sound check", mix={"inputs": {"roland": {"muted": False}}})
+    until(lambda: abs(max(engine.levels["mix"]) + 18) < 1)
+
+    # Unsaved scenes reach the window's save prompt, and its Save clears them.
+    call("mixer", op="sync", nudge=5)
+    assert test_unsaved()
+    mixer.save()
+    assert not test_unsaved()
+    call("mixer", op="sync", reset=True, save=True)
+    assert not test_unsaved()
 
 
 def run():
@@ -145,6 +214,8 @@ def run():
                 pump()
             assert mixer.engine.confirmed, mixer.engine.attached
             assert not mon.enabled("phone")
+            check_profiles()
+            check_meters()
             mon.switches["roland"].set_active(True)
             report, _ = call("observe", mode="audio", source="roland", duration_ms=600)
             assert -24 < report["audio"]["peak_dbfs"] < -12, report
@@ -153,6 +224,7 @@ def run():
         finally:
             stim.terminate()
             stim.wait(timeout=3)
+        until(lambda: mixer.engine.status.get("roland") is None)
     call("observe", mode="audio", source="laptop", fail=True)
     call("observe", mode="av", duration_ms=1000, fail=True, revoke=True)
     call("observe", mode="video", fail=True)

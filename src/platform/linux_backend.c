@@ -30,6 +30,16 @@ typedef struct TdcInflightOp {
     guint             timer_source_id;
 } TdcInflightOp;
 
+/* Hardware serial of an authorized wireless transport. ADB assigns a new
+ * transport ID on every connection, so an entry never outlives its phone. */
+typedef struct TdcKnownIdentity {
+    char        serial[TDC_SERIAL_MAX];
+    uint64_t    adb_transport_id;
+    TdcDeviceId identity;
+    bool        verified;
+    uint64_t    retry_at_us;
+} TdcKnownIdentity;
+
 struct TdcLinuxBackend {
     TdcBackend             base;
     GMainContext          *main_ctx;
@@ -61,6 +71,8 @@ struct TdcLinuxBackend {
 
     pthread_mutex_t        ops_mu;
     TdcInflightOp          ops[TDC_MAX_INFLIGHT_OPS];
+    TdcKnownIdentity       identities[TDC_MAX_DEVICES];
+    size_t                 next_identity;
     TdcOperationToken      discovery_token;
     bool                   qr_active;
     bool                   qr_pair_launched;
@@ -161,6 +173,17 @@ static gboolean deliver_event_on_main(gpointer data)
 
         b->sink(&me->event, b->sink_user_data);
 
+        /* Saved executable overrides apply from startup, and a rejected
+         * override must not outlive its failed validation. */
+        if ((me->event.kind == TDC_EVENT_CONFIG_LOADED
+             || me->event.kind == TDC_EVENT_DEPENDENCIES_APPLIED)
+            && b->controller != NULL) {
+            const TdcStateSnapshot *applied = tdc_controller_snapshot(b->controller);
+            if (applied != NULL && !applied->dependencies.applying) {
+                b->deps_cfg = applied->config.dependencies;
+            }
+        }
+
         /* Reap failed/stopped capture child immediately if no session op remains active. */
         if ((me->event.kind == TDC_EVENT_SESSION_FAILED
              || me->event.kind == TDC_EVENT_SESSION_STOPPED)
@@ -220,6 +243,13 @@ static gboolean deliver_event_on_main(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+void tdc_linux_trace_preview(TdcBackend *backend, const TdcPreviewTimingRow *row)
+{
+    if (backend != NULL) {
+        (void)tdc_timing_csv_write_preview(as_linux(backend)->timing_csv, row);
+    }
+}
+
 static void emit_event_async(TdcLinuxBackend *b, const TdcEvent *ev)
 {
     if (b == NULL || ev == NULL
@@ -263,8 +293,9 @@ static void on_mailbox_wake(void *user_data)
     if (b != NULL && b->on_preview_ready != NULL
         && !atomic_load_explicit(&b->shutting_down, memory_order_acquire)
         && !atomic_exchange_explicit(&b->preview_wake_queued, true, memory_order_acq_rel)) {
+        /* Ahead of redraws, so that no frame is overwritten before it is queued. */
         GSource *src = g_idle_source_new();
-        g_source_set_priority(src, G_PRIORITY_HIGH_IDLE + 20);
+        g_source_set_priority(src, G_PRIORITY_DEFAULT);
         g_source_set_callback(src, wake_preview_on_main, b, NULL);
         g_source_attach(src, b->main_ctx);
         g_source_unref(src);
@@ -277,14 +308,16 @@ static void on_output_event(const TdcEvent *ev, void *user_data)
     if (b == NULL || ev == NULL) {
         return;
     }
-    TdcEvent stamped = *ev;
-    if (stamped.kind == TDC_EVENT_PW_NODE_CHANGED && stamped.token.kind == TDC_OP_NONE) {
+    if (ev->kind == TDC_EVENT_PW_NODE_CHANGED && ev->token.kind == TDC_OP_NONE) {
+        TdcEvent stamped = *ev;
         stamped.token.kind = (stamped.data.pw_node.output == TDC_OUTPUT_CAMERA)
                                  ? TDC_OP_PW_CAMERA
                                  : TDC_OP_PW_MIC;
         stamped.token.operation_rev = UINT64_C(1);
+        emit_event_async(b, &stamped);
+        return;
     }
-    emit_event_async(b, &stamped);
+    emit_event_async(b, ev);
 }
 
 static void on_avahi_batch(const TdcMdnsBatch *batch, uint64_t now_us, void *user_data)
@@ -538,6 +571,68 @@ typedef struct WorkerTask {
     bool              clear_devices_inflight;
 } WorkerTask;
 
+/* A Wi-Fi transport is listed by address only. Without the phone's own serial
+ * its settings cannot be stored, restored or matched after a reconnect. */
+static void resolve_wireless_identities(TdcLinuxBackend *b,
+                                        const char *adb_exe,
+                                        const volatile int *cancel_flag,
+                                        TdcDeviceList *devices)
+{
+    for (size_t i = 0u; i < devices->count; ++i) {
+        TdcDevice *d = &devices->devices[i];
+        if (d->transport.kind != TDC_TRANSPORT_WIFI || d->state != TDC_DEV_AUTHORIZED
+            || d->identity_verified || !d->transport.has_adb_transport_id) {
+            continue;
+        }
+
+        uint64_t now_us = tdc_clock_monotonic_ns() / 1000ULL;
+        TdcKnownIdentity known;
+        bool found = false;
+        pthread_mutex_lock(&b->ops_mu);
+        for (size_t k = 0u; k < TDC_MAX_DEVICES && !found; ++k) {
+            if (b->identities[k].adb_transport_id == d->transport.adb_transport_id
+                && strcmp(b->identities[k].serial, d->transport.serial) == 0) {
+                known = b->identities[k];
+                found = true;
+            }
+        }
+        pthread_mutex_unlock(&b->ops_mu);
+
+        if (!found || (!known.verified && now_us >= known.retry_at_us)) {
+            memset(&known, 0, sizeof(known));
+            (void)snprintf(known.serial, sizeof(known.serial), "%s", d->transport.serial);
+            known.adb_transport_id = d->transport.adb_transport_id;
+            TdcError err = tdc_adb_read_identity(adb_exe, known.serial, 2000,
+                                                 cancel_flag, &known.identity);
+            if (err == TDC_ERR_CANCELED) {
+                return;
+            }
+            known.verified = err == TDC_OK;
+            known.retry_at_us = tdc_clock_monotonic_ns() / 1000ULL + 15000000ULL;
+
+            pthread_mutex_lock(&b->ops_mu);
+            size_t slot = TDC_MAX_DEVICES;
+            for (size_t k = 0u; k < TDC_MAX_DEVICES; ++k) {
+                if (strcmp(b->identities[k].serial, known.serial) == 0) {
+                    slot = k;
+                    break;
+                }
+            }
+            if (slot == TDC_MAX_DEVICES) {
+                slot = b->next_identity;
+                b->next_identity = (slot + 1u) % TDC_MAX_DEVICES;
+            }
+            b->identities[slot] = known;
+            pthread_mutex_unlock(&b->ops_mu);
+        }
+
+        if (known.verified) {
+            d->identity = known.identity;
+            d->identity_verified = true;
+        }
+    }
+}
+
 static void run_worker_task(WorkerTask *t)
 {
     TdcLinuxBackend *b = t->backend;
@@ -560,6 +655,9 @@ static void run_worker_task(WorkerTask *t)
         ev.kind = TDC_EVENT_DEVICE_INVENTORY;
         ev.origin = TDC_ORIGIN_ADB_TRACKER;
         ev.error = tdc_adb_list_devices(t->adb_exe, 4000, cancel_flag, &ev.data.inventory);
+        if (ev.error == TDC_OK) {
+            resolve_wireless_identities(b, t->adb_exe, cancel_flag, &ev.data.inventory);
+        }
         emit_event_async(b, &ev);
         break;
     }
@@ -662,14 +760,19 @@ static void run_worker_task(WorkerTask *t)
                 ev.error = enc_err;
             } else {
                 char store_err[TDC_STORE_ERROR_MAX];
+                bool backup = t->data.config_save.backup_before_write;
                 bool backed_up = false;
-                if (t->data.config_save.backup_before_write) {
+                if (backup) {
                     TdcStoreStatus bst = tdc_config_store_backup(
                         t->config_path, t->data.config_save.backup_from_version, store_err);
                     backed_up = (bst == TDC_STORE_OK || bst == TDC_STORE_NOT_FOUND);
                 }
-                TdcStoreStatus wst = tdc_config_store_write_atomic(
-                    t->config_path, toml, toml_len, store_err);
+                /* Never replace an older-schema file that could not be backed up. */
+                TdcStoreStatus wst = TDC_STORE_IO_ERROR;
+                if (!backup || backed_up) {
+                    wst = tdc_config_store_write_atomic(
+                        t->config_path, toml, toml_len, store_err);
+                }
                 ev.error = (wst == TDC_STORE_OK) ? TDC_OK : TDC_ERR_IO;
                 ev.data.config_saved.saved_rev = t->token.deps.config_rev;
                 ev.data.config_saved.migration_backup_complete = backed_up;
@@ -1129,6 +1232,11 @@ static gboolean on_poll_tick(gpointer data)
         trigger_bg_discovery_poll(b);
         trigger_bg_devices_poll(b);
     }
+    /* Avahi announces a service once, but its record expires after a minute.
+     * Browse again every 45 s so a phone that is still there stays listed. */
+    if ((b->poll_tick_count % 60u) == 0u && b->avahi != NULL) {
+        tdc_avahi_browser_refresh(b->avahi);
+    }
 
     return G_SOURCE_CONTINUE;
 }
@@ -1172,7 +1280,6 @@ static gboolean on_scheduled_timer(gpointer data)
         }
     }
     release_op_slot(b, tf->op_slot);
-    free(tf);
     return G_SOURCE_REMOVE;
 }
 
@@ -1387,6 +1494,7 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
             emit_event_async(b, &fev);
             return TDC_ERR_LAUNCH_FAILED;
         }
+        tdc_media_session_set_timing(b->session, b->timing_csv);
         tdc_media_session_set_preview_visibility(b->session,
                                                  b->preview_active,
                                                  b->preview_vis_gen,
@@ -1397,6 +1505,7 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
     if (request->kind == TDC_REQ_SET_TIMING_TRACE) {
         tdc_pairing_secret_scrub(sec);
         if (b->timing_csv != NULL) {
+            tdc_media_session_set_timing(b->session, NULL);
             tdc_timing_csv_close(b->timing_csv);
             b->timing_csv = NULL;
         }
@@ -1406,6 +1515,7 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
             b->timing_csv = tdc_timing_csv_open(request->data.timing_trace.path);
             if (b->timing_csv != NULL) {
                 enabled = true;
+                tdc_media_session_set_timing(b->session, b->timing_csv);
             } else {
                 err = TDC_ERR_IO;
             }
@@ -1440,7 +1550,7 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
         if (ms == 0u) ms = 1u;
 
         GSource *src = g_timeout_source_new(ms);
-        g_source_set_callback(src, on_scheduled_timer, tf, NULL);
+        g_source_set_callback(src, on_scheduled_timer, tf, free);
         guint sid = g_source_attach(src, b->main_ctx);
         g_source_unref(src);
 
@@ -1724,6 +1834,12 @@ TdcLinuxBackend *tdc_linux_backend_create(const TdcLinuxBackendOpts *opts)
     atomic_init(&b->active_workers, 0u);
 
     b->mailbox = tdc_preview_mailbox_create(on_mailbox_wake, b);
+
+    /* Same trace as Diagnostics, from the first frame. */
+    const char *trace_dir = getenv("TDC_TIMING_TRACE");
+    if (trace_dir != NULL && trace_dir[0] != '\0') {
+        b->timing_csv = tdc_timing_csv_open(trace_dir);
+    }
 
     if (opts == NULL || opts->enable_pipewire) {
         TdcOutputConfig ocfg;

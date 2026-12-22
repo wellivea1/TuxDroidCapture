@@ -41,6 +41,15 @@ TdcError tdc_adb_list_devices(const char *adb_exe,
                               const volatile int *cancel_flag,
                               TdcDeviceList *out_devices);
 
+/* Reads the phone's own serial number over an authorized transport. A wireless
+ * transport is named after its address, which changes, so this is what ties it
+ * to the same phone's saved settings. */
+TdcError tdc_adb_read_identity(const char *adb_exe,
+                               const char *serial,
+                               int timeout_ms,
+                               const volatile int *cancel_flag,
+                               TdcDeviceId *out_identity);
+
 /* Runs `adb mdns services` and parses via tdc_adb_parse_mdns(). */
 TdcError tdc_adb_list_mdns(const char *adb_exe,
                            uint64_t now_us,

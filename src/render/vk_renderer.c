@@ -16,7 +16,9 @@
 
 #define TDC_PI 3.14159265358979323846
 #define TDC_VK_INFLIGHT_SLOTS   2u
-#define TDC_VK_EXPORT_SLOTS     4u
+/* One being drawn, one waiting, one on screen and spares for a slow compositor.
+ * Without a free slot the preview falls back to a costly CPU copy. */
+#define TDC_VK_EXPORT_SLOTS     6u
 #define TDC_DRM_FORMAT_ARGB8888 0x34325241u
 #define TDC_DRM_FORMAT_MOD_LIN  UINT64_C(0)
 
@@ -2399,6 +2401,17 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
         vkCmdCopyImageToBuffer(cmd, vk->img_nv12_uv.image,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                vk->staging_down.buffer, 1u, &rcpy);
+    }
+
+    if (need_cpu_readback) {
+        /* A fence orders the copies but does not make them visible to the CPU. */
+        VkMemoryBarrier host;
+        memset(&host, 0, sizeof(host));
+        host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0u, 1u, &host, 0u, NULL, 0u, NULL);
     }
 
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {

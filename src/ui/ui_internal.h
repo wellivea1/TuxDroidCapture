@@ -37,6 +37,8 @@ typedef struct TdcUiStatus {
     TdcDiagnosticStage stage;
 } TdcUiStatus;
 
+struct TdcPreviewTimingRow;
+
 /*
  * The controller, backend and GtkApplication are borrowed.
  * The UI owns its window reference and private implementation objects.
@@ -80,6 +82,12 @@ struct TdcUiApp {
     GtkWidget *action_band;
     GtkWidget *mixer_page;
     bool mix_flowing;
+    /* Scene edits live in the embedded mixer. It keeps the flag current and
+     * supplies the save hook, which returns true once nothing is unsaved. */
+    bool mixer_unsaved;
+    bool (*save_mixer)(void);
+    /* Optional. Receives every presented preview frame. */
+    void (*trace_preview)(TdcBackend *backend, const struct TdcPreviewTimingRow *row);
     GtkLabel *operation_label;
     GtkButton *details_button;
     GtkButton *primary_button;
@@ -120,6 +128,12 @@ void tdc_ui_app_destroy(TdcUiApp *app);
 
 TdcError tdc_ui_dispatch(TdcUiApp *app, const TdcCommand *cmd);
 void tdc_ui_refresh_all(TdcUiApp *app);
+
+/* Shared by every save control, so that they report the same state. */
+void tdc_ui_save_settings(TdcUiApp *app);
+const char *tdc_ui_save_status(const TdcStateSnapshot *snap,
+                               const TdcPresentation *pres,
+                               TdcStatusTone *tone);
 
 void tdc_ui_show_page(TdcUiApp *app, TdcUiPage page);
 void tdc_ui_show_diagnostics(TdcUiApp *app, TdcDiagnosticStage stage);

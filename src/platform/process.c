@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,19 @@ static void close_fd_safe(int *fd)
     }
 }
 
+/* Worker threads run commands concurrently, so the disposition cannot be
+ * swapped around each write: one thread would restore the default while another
+ * is still writing. Set it once. Children reset it before exec. */
+static void ignore_sigpipe(void)
+{
+    struct sigaction sa;
+    if (sigaction(SIGPIPE, NULL, &sa) == 0 && sa.sa_handler == SIG_DFL) {
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_IGN;
+        (void)sigaction(SIGPIPE, &sa, NULL);
+    }
+}
+
 static bool set_nonblocking(int fd)
 {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -34,32 +48,139 @@ static bool set_nonblocking(int fd)
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-static void child_close_extra_fds(int keep_fd)
+/* Everything except the standard streams closes on exec. */
+static void child_close_extra_fds(void)
 {
-#ifdef __linux__
-    /* Prefer close_range() when available on modern Linux kernels. */
-    if (keep_fd < 3) {
-        if (close_range(3u, ~0u, 0u) == 0) {
-            return;
-        }
-    } else {
-        bool ok1 = (keep_fd == 3) || (close_range(3u, (unsigned int)(keep_fd - 1), 0u) == 0);
-        bool ok2 = (close_range((unsigned int)(keep_fd + 1), ~0u, 0u) == 0);
-        if (ok1 && ok2) {
-            return;
-        }
+#ifdef CLOSE_RANGE_CLOEXEC
+    if (close_range(3u, ~0u, CLOSE_RANGE_CLOEXEC) == 0) {
+        return;
     }
 #endif
-    /* Fallback: iterate /proc/self/fd or sysconf(_SC_OPEN_MAX). */
     long max_fd = sysconf(_SC_OPEN_MAX);
     if (max_fd < 0 || max_fd > 65536) {
         max_fd = 4096;
     }
     for (int fd = 3; fd < (int)max_fd; ++fd) {
-        if (fd != keep_fd) {
-            (void)close(fd);
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+}
+
+typedef struct ChildPlan {
+    const TdcProcessSpawnOpts *opts;
+    char *const *envp;
+    int in, out, err; /* Child ends of the pipes, or -1 for /dev/null */
+    int failure;      /* Receives errno if the program cannot be started */
+    pid_t parent;
+    sigset_t mask;
+} ChildPlan;
+
+static bool child_stdio(int fd, int standard)
+{
+    int source = fd >= 0 ? fd
+                         : open("/dev/null", standard == STDIN_FILENO ? O_RDONLY : O_WRONLY);
+    if (source < 0) {
+        return fd < 0; /* Without /dev/null the inherited stream has to do. */
+    }
+    if (source == standard) {
+        return fcntl(source, F_SETFD, 0) == 0;
+    }
+    return dup2(source, standard) >= 0;
+}
+
+/*
+ * Runs in the parent's memory while the calling thread is suspended. Only
+ * async-signal-safe calls are allowed, and no parent memory may be written.
+ */
+__attribute__((noreturn, noinline)) static void child_main(const ChildPlan *plan)
+{
+    const TdcProcessSpawnOpts *opts = plan->opts;
+    int failure = plan->failure;
+    int error;
+
+    /* A handler of the parent must not run here. exec() keeps ignored signals
+     * ignored, so SIGPIPE is restored as well. */
+    for (int sig = 1; sig < NSIG; ++sig) {
+        struct sigaction sa;
+        if (sigaction(sig, NULL, &sa) == 0
+            && (sig == SIGPIPE ? sa.sa_handler != SIG_DFL
+                               : sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN)) {
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = SIG_DFL;
+            (void)sigaction(sig, &sa, NULL);
         }
     }
+
+    (void)setpgid(0, 0);
+    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (getppid() != plan->parent) {
+        _exit(127);
+    }
+
+    if (!child_stdio(plan->in, STDIN_FILENO)
+        || !child_stdio(plan->out, STDOUT_FILENO)
+        || !child_stdio(plan->err, STDERR_FILENO)) {
+        goto fail;
+    }
+
+    child_close_extra_fds();
+
+    /* Optional inherited fd (e.g. AF_UNIX export socket). */
+    if (opts->inherit_fd >= 0) {
+        if (failure == opts->inherit_target
+            && (failure = fcntl(failure, F_DUPFD_CLOEXEC, failure + 1)) < 0) {
+            _exit(127);
+        }
+        int keep = (opts->inherit_target >= 3) ? opts->inherit_target : opts->inherit_fd;
+        if ((keep != opts->inherit_fd && dup2(opts->inherit_fd, keep) < 0)
+            || fcntl(keep, F_SETFD, 0) < 0) {
+            goto fail;
+        }
+    }
+
+    (void)pthread_sigmask(SIG_SETMASK, &plan->mask, NULL);
+    /* POSIX execvp expects char *const *; cast away const safely. */
+    execvpe(opts->argv[0], (char *const *)(uintptr_t)opts->argv, plan->envp);
+
+fail:
+    error = errno;
+    (void)!write(failure, &error, sizeof(error));
+    _exit(127);
+}
+
+/* The current environment with KEY=VAL overrides applied. Free the array only. */
+static char **merge_environment(const char *const *overrides)
+{
+    size_t count = 0u, extra = 0u, n = 0u;
+    while (environ != NULL && environ[count] != NULL) {
+        ++count;
+    }
+    while (overrides != NULL && overrides[extra] != NULL) {
+        ++extra;
+    }
+
+    char **merged = (char **)calloc(count + extra + 1u, sizeof(*merged));
+    if (merged == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        bool replaced = false;
+        for (size_t k = 0u; k < extra && !replaced; ++k) {
+            const char *eq = strchr(overrides[k], '=');
+            replaced = eq != NULL && eq > overrides[k]
+                       && strncmp(environ[i], overrides[k],
+                                  (size_t)(eq - overrides[k]) + 1u) == 0;
+        }
+        if (!replaced) {
+            merged[n++] = environ[i];
+        }
+    }
+    for (size_t k = 0u; k < extra; ++k) {
+        const char *eq = strchr(overrides[k], '=');
+        if (eq != NULL && eq > overrides[k]) {
+            merged[n++] = (char *)(uintptr_t)overrides[k];
+        }
+    }
+    return merged;
 }
 
 bool tdc_process_spawn(const TdcProcessSpawnOpts *opts, TdcProcess *out_proc)
@@ -78,191 +199,70 @@ bool tdc_process_spawn(const TdcProcessSpawnOpts *opts, TdcProcess *out_proc)
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
     int exec_pipe[2] = {-1, -1};
+    int error = 0;
+    pid_t pid = -1;
+    ChildPlan plan = { .opts = opts, .parent = getpid() };
 
-    if (pipe2(exec_pipe, O_CLOEXEC) != 0) {
-        return false;
+    char **envp = merge_environment(opts->env_overrides);
+    if (envp != NULL && pipe2(exec_pipe, O_CLOEXEC) == 0
+        && (!opts->capture_stdin || pipe2(in_pipe, O_CLOEXEC) == 0)
+        && (!opts->capture_stdout || pipe2(out_pipe, O_CLOEXEC) == 0)
+        && (!opts->capture_stderr || pipe2(err_pipe, O_CLOEXEC) == 0)) {
+        sigset_t all;
+        int state;
+
+        plan.envp = envp;
+        plan.in = in_pipe[0];
+        plan.out = out_pipe[1];
+        plan.err = err_pipe[1];
+        plan.failure = exec_pipe[1];
+
+        /* vfork, not fork. Copying this process takes milliseconds, holds the
+         * locks of every malloc arena and write-protects all memory. The app
+         * polls ADB during capture, and each poll delayed video frames. */
+        (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+        sigfillset(&all);
+        (void)pthread_sigmask(SIG_SETMASK, &all, &plan.mask);
+        pid = vfork();
+        if (pid == 0) {
+            child_main(&plan);
+        }
+        if (pid < 0) {
+            error = errno;
+        }
+        (void)pthread_sigmask(SIG_SETMASK, &plan.mask, NULL);
+        (void)pthread_setcancelstate(state, NULL);
+    } else {
+        error = errno;
     }
-    if (opts->capture_stdin && pipe2(in_pipe, O_CLOEXEC) != 0) {
-        goto fail;
-    }
-    if (opts->capture_stdout && pipe2(out_pipe, O_CLOEXEC) != 0) {
-        goto fail;
-    }
-    if (opts->capture_stderr && pipe2(err_pipe, O_CLOEXEC) != 0) {
-        goto fail;
-    }
+    free(envp);
 
-    pid_t parent_pid = getpid();
-    pid_t pid = fork();
-    if (pid < 0) {
-        goto fail;
-    }
-
-    if (pid == 0) {
-        /* Child process: async-signal-safe operations only. */
-        (void)setpgid(0, 0);
-        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (getppid() != parent_pid) {
-            _exit(127);
-        }
-
-        /* Reset SIGPIPE to default in child. */
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = SIG_DFL;
-        (void)sigaction(SIGPIPE, &sa, NULL);
-
-        close_fd_safe(&exec_pipe[0]);
-
-        if (opts->capture_stdin) {
-            close_fd_safe(&in_pipe[1]);
-            if (dup2(in_pipe[0], STDIN_FILENO) < 0) {
-                int e = errno;
-                (void)write(exec_pipe[1], &e, sizeof(e));
-                _exit(127);
-            }
-            close_fd_safe(&in_pipe[0]);
-        } else {
-            int devnull = open("/dev/null", O_RDONLY);
-            if (devnull >= 0) {
-                (void)dup2(devnull, STDIN_FILENO);
-                if (devnull > 2) {
-                    (void)close(devnull);
-                }
-            }
-        }
-
-        if (opts->capture_stdout) {
-            close_fd_safe(&out_pipe[0]);
-            if (dup2(out_pipe[1], STDOUT_FILENO) < 0) {
-                int e = errno;
-                (void)write(exec_pipe[1], &e, sizeof(e));
-                _exit(127);
-            }
-            close_fd_safe(&out_pipe[1]);
-        } else {
-            int devnull = open("/dev/null", O_WRONLY);
-            if (devnull >= 0) {
-                (void)dup2(devnull, STDOUT_FILENO);
-                if (devnull > 2) {
-                    (void)close(devnull);
-                }
-            }
-        }
-
-        if (opts->capture_stderr) {
-            close_fd_safe(&err_pipe[0]);
-            if (dup2(err_pipe[1], STDERR_FILENO) < 0) {
-                int e = errno;
-                (void)write(exec_pipe[1], &e, sizeof(e));
-                _exit(127);
-            }
-            close_fd_safe(&err_pipe[1]);
-        } else {
-            int devnull = open("/dev/null", O_WRONLY);
-            if (devnull >= 0) {
-                (void)dup2(devnull, STDERR_FILENO);
-                if (devnull > 2) {
-                    (void)close(devnull);
-                }
-            }
-        }
-
-        /* Handle optional inherited fd (e.g. AF_UNIX export socket). */
-        int keep_fd = -1;
-        if (opts->inherit_fd >= 0) {
-            int target = (opts->inherit_target >= 3) ? opts->inherit_target : opts->inherit_fd;
-            /* Ensure exec_pipe[1] does not collide with target. */
-            if (exec_pipe[1] == target) {
-                int moved = fcntl(exec_pipe[1], F_DUPFD_CLOEXEC, target + 1);
-                if (moved < 0) {
-                    int e = errno;
-                    (void)write(exec_pipe[1], &e, sizeof(e));
-                    _exit(127);
-                }
-                (void)close(exec_pipe[1]);
-                exec_pipe[1] = moved;
-            }
-            if (target != opts->inherit_fd) {
-                if (dup2(opts->inherit_fd, target) < 0) {
-                    int e = errno;
-                    (void)write(exec_pipe[1], &e, sizeof(e));
-                    _exit(127);
-                }
-            }
-            int fdflags = fcntl(target, F_GETFD, 0);
-            if (fdflags >= 0) {
-                (void)fcntl(target, F_SETFD, fdflags & ~FD_CLOEXEC);
-            }
-            keep_fd = target;
-        }
-
-        /* Close all other fds except keep_fd and exec_pipe[1] (which is CLOEXEC). */
-        int saved_exec_fd = exec_pipe[1];
-        if (keep_fd < 3) {
-            /* Keep saved_exec_fd open until execvp closes it via CLOEXEC. */
-            child_close_extra_fds(saved_exec_fd);
-        } else {
-            long max_fd = sysconf(_SC_OPEN_MAX);
-            if (max_fd < 0 || max_fd > 65536) {
-                max_fd = 4096;
-            }
-            for (int fd = 3; fd < (int)max_fd; ++fd) {
-                if (fd != keep_fd && fd != saved_exec_fd) {
-                    (void)close(fd);
-                }
-            }
-        }
-
-        /* Apply optional KEY=VAL environment overrides in child before execvp. */
-        if (opts->env_overrides != NULL) {
-            for (size_t i = 0u; opts->env_overrides[i] != NULL; ++i) {
-                const char *kv = opts->env_overrides[i];
-                const char *eq = strchr(kv, '=');
-                if (eq != NULL && eq > kv && (size_t)(eq - kv) < 128u) {
-                    char key[128];
-                    size_t klen = (size_t)(eq - kv);
-                    memcpy(key, kv, klen);
-                    key[klen] = '\0';
-                    (void)setenv(key, eq + 1, 1);
-                }
-            }
-        }
-
-        /* POSIX execvp expects char *const *; cast away const safely. */
-        char *const *mut_argv = (char *const *)(uintptr_t)opts->argv;
-        execvp(opts->argv[0], mut_argv);
-
-        int err = errno;
-        (void)write(saved_exec_fd, &err, sizeof(err));
-        _exit(127);
-    }
-
-    /* Parent process. */
-    (void)setpgid(pid, pid); /* Also set from parent to avoid race. */
-    close_fd_safe(&exec_pipe[1]);
     close_fd_safe(&in_pipe[0]);
     close_fd_safe(&out_pipe[1]);
     close_fd_safe(&err_pipe[1]);
+    close_fd_safe(&exec_pipe[1]);
 
-    /* Wait for execvp result (EOF = success, sizeof(int) = errno). */
-    int child_errno = 0;
-    ssize_t r;
-    do {
-        r = read(exec_pipe[0], &child_errno, sizeof(child_errno));
-    } while (r < 0 && errno == EINTR);
+    /* End of file means that exec() closed the pipe, so the program runs. */
+    ssize_t got = 0;
+    while (pid > 0 && (got = read(exec_pipe[0], &error, sizeof(error))) < 0
+           && errno == EINTR) {
+        /* retry */
+    }
     close_fd_safe(&exec_pipe[0]);
 
-    if (r > 0) {
-        /* execvp failed in child; reap immediately. */
+    if (pid > 0 && got > 0) {
+        /* The program could not be started. Reap the child immediately. */
         int status = 0;
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
             /* retry */
         }
+        pid = -1;
+    }
+    if (pid < 0) {
         close_fd_safe(&in_pipe[1]);
         close_fd_safe(&out_pipe[0]);
         close_fd_safe(&err_pipe[0]);
-        errno = child_errno;
+        errno = error;
         return false;
     }
 
@@ -271,17 +271,6 @@ bool tdc_process_spawn(const TdcProcessSpawnOpts *opts, TdcProcess *out_proc)
     out_proc->stdout_fd = out_pipe[0];
     out_proc->stderr_fd = err_pipe[0];
     return true;
-
-fail:
-    close_fd_safe(&exec_pipe[0]);
-    close_fd_safe(&exec_pipe[1]);
-    close_fd_safe(&in_pipe[0]);
-    close_fd_safe(&in_pipe[1]);
-    close_fd_safe(&out_pipe[0]);
-    close_fd_safe(&out_pipe[1]);
-    close_fd_safe(&err_pipe[0]);
-    close_fd_safe(&err_pipe[1]);
-    return false;
 }
 
 void tdc_process_close_fds(TdcProcess *proc)
@@ -471,11 +460,8 @@ bool tdc_process_run_capture_env(const char *const *argv,
         (void)set_nonblocking(proc.stderr_fd);
     }
 
-    /* Ignore SIGPIPE during pipe write (restore/handle via EPIPE safely). */
-    struct sigaction ign_sa, old_sa;
-    memset(&ign_sa, 0, sizeof(ign_sa));
-    ign_sa.sa_handler = SIG_IGN;
-    bool sigpipe_saved = (sigaction(SIGPIPE, &ign_sa, &old_sa) == 0);
+    static pthread_once_t sigpipe_once = PTHREAD_ONCE_INIT;
+    (void)pthread_once(&sigpipe_once, ignore_sigpipe);
 
     size_t stdin_off = 0u;
     size_t out_len = 0u;
@@ -564,10 +550,6 @@ bool tdc_process_run_capture_env(const char *const *argv,
         if (idx_err >= 0 && (pfds[idx_err].revents & (POLLIN | POLLHUP | POLLERR))) {
             drain_fd_into(&proc.stderr_fd, stderr_buf, stderr_cap, &err_len);
         }
-    }
-
-    if (sigpipe_saved) {
-        (void)sigaction(SIGPIPE, &old_sa, NULL);
     }
 
     if (timed_out || canceled) {

@@ -36,6 +36,8 @@ void tdc_audio_ring_init(TdcAudioRing *r) {
     atomic_init(&r->stale_timeout_ns, TDC_DEFAULT_STALE_NS);
     atomic_init(&r->peak_bits, float_to_bits(0.0f));
     atomic_init(&r->has_pcm, false);
+    atomic_init(&r->meter[0], 0u);
+    atomic_init(&r->meter[1], 0u);
 }
 
 void tdc_audio_ring_set_gate(TdcAudioRing *r, bool session_live, bool audio_enabled) {
@@ -57,6 +59,38 @@ void tdc_audio_ring_set_muted(TdcAudioRing *r, bool muted) {
     atomic_store_explicit(&r->muted, muted, memory_order_release);
 }
 
+uint32_t tdc_audio_ring_meter(TdcAudioRing *r,
+                              const int16_t *pcm,
+                              uint32_t sample_count) {
+    uint32_t peak[2] = {0u, 0u};
+
+    if (r == NULL || pcm == NULL) {
+        return 0u;
+    }
+    for (uint32_t i = 0u; i < sample_count; i++) {
+        int32_t v = pcm[i];
+        uint32_t mag = (uint32_t)((v < 0) ? -v : v);
+        if (mag > peak[i & 1u]) {
+            peak[i & 1u] = mag;
+        }
+    }
+    /* Racing with take_meter() can only repeat a level once, never invent one. */
+    for (uint32_t ch = 0u; ch < 2u; ch++) {
+        if (peak[ch] > atomic_load_explicit(&r->meter[ch], memory_order_relaxed)) {
+            atomic_store_explicit(&r->meter[ch], peak[ch], memory_order_relaxed);
+        }
+    }
+    return (peak[0] > peak[1]) ? peak[0] : peak[1];
+}
+
+void tdc_audio_ring_take_meter(TdcAudioRing *r, uint32_t out_levels[2]) {
+    for (uint32_t ch = 0u; ch < 2u; ch++) {
+        out_levels[ch] = (r != NULL)
+            ? atomic_exchange_explicit(&r->meter[ch], 0u, memory_order_relaxed)
+            : 0u;
+    }
+}
+
 uint32_t tdc_audio_ring_push(TdcAudioRing *r,
                              const int16_t *pcm,
                              uint32_t sample_count,
@@ -65,19 +99,8 @@ uint32_t tdc_audio_ring_push(TdcAudioRing *r,
         return 0u;
     }
 
-    /* Pre-mute linear peak computed on raw incoming phone PCM. */
-    float peak = 0.0f;
-    for (uint32_t i = 0u; i < sample_count; i++) {
-        int32_t v = pcm[i];
-        int32_t mag = (v < 0) ? -v : v;
-        float norm = (float)mag / 32768.0f;
-        if (norm > peak) {
-            peak = norm;
-        }
-    }
-    if (peak > 1.0f) {
-        peak = 1.0f;
-    }
+    /* Pre-mute linear peak computed on raw incoming PCM. */
+    float peak = (float)tdc_audio_ring_meter(r, pcm, sample_count) / 32768.0f;
     atomic_store_explicit(&r->peak_bits, float_to_bits(peak), memory_order_relaxed);
     atomic_store_explicit(&r->has_pcm, true, memory_order_release);
     atomic_store_explicit(&r->last_write_ns, now_ns, memory_order_release);
@@ -91,7 +114,7 @@ uint32_t tdc_audio_ring_push(TdcAudioRing *r,
     if (to_write > free_space) {
         uint32_t dropped = to_write - free_space;
         atomic_fetch_add_explicit(&r->overrun_drops, dropped, memory_order_relaxed);
-        /* Keep newest audio by advancing input pointer when overflowing. */
+        /* The producer must not move read_idx, so shorten the incoming block. */
         pcm += dropped;
         to_write = free_space;
     }

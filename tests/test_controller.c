@@ -108,8 +108,130 @@ static void emit_probe_capabilities(TdcFakeBackend *fb,
     tdc_fake_backend_emit(fb, &ev);
 }
 
+static void load_config(TdcController *ctrl, TdcFakeBackend *fb,
+                        const TdcConfig *config)
+{
+    TdcCommand cmd = { .kind = TDC_CMD_RELOAD_CONFIG, .issued_at_us = 1000u };
+    TdcEvent ev;
+
+    assert(tdc_controller_dispatch(ctrl, &cmd) == TDC_OK);
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = TDC_EVENT_CONFIG_LOADED;
+    ev.origin = TDC_ORIGIN_CONFIG_STORE;
+    ev.token = tdc_fake_backend_last_request(fb)->token;
+    ev.sequence = 1u;
+    ev.observed_at_us = 2000u;
+    ev.data.config_loaded.report.status = config != NULL ? TDC_CONFIG_LOADED
+                                                         : TDC_CONFIG_MISSING;
+    ev.data.config_loaded.report.source_schema_version = TDC_CONFIG_SCHEMA_VERSION;
+    if (config != NULL) {
+        ev.data.config_loaded.config = *config;
+    } else {
+        tdc_config_defaults(&ev.data.config_loaded.config);
+    }
+    tdc_fake_backend_emit(fb, &ev);
+}
+
+static TdcDevice phone(TdcTransportKind kind, const char *serial, uint64_t id)
+{
+    TdcDevice d;
+
+    memset(&d, 0, sizeof(d));
+    d.transport.kind = kind;
+    strcpy(d.transport.serial, serial);
+    d.transport.has_adb_transport_id = true;
+    d.transport.adb_transport_id = id;
+    d.state = TDC_DEV_AUTHORIZED;
+    strcpy(d.identity.value, "R5CX123456");
+    d.identity_verified = true;
+    return d;
+}
+
+static void list_devices(TdcController *ctrl, TdcFakeBackend *fb,
+                         const TdcDevice *devices, size_t count)
+{
+    TdcCommand cmd = { .kind = TDC_CMD_REFRESH_DEVICES, .issued_at_us = 3000u };
+    TdcEvent ev;
+
+    assert(tdc_controller_dispatch(ctrl, &cmd) == TDC_OK);
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = TDC_EVENT_DEVICE_INVENTORY;
+    ev.origin = TDC_ORIGIN_ADB_TRACKER;
+    ev.token = tdc_fake_backend_last_request(fb)->token;
+    ev.sequence = 1u;
+    ev.observed_at_us = 4000u;
+    ev.data.inventory.count = count;
+    memcpy(ev.data.inventory.devices, devices, count * sizeof(*devices));
+    tdc_fake_backend_emit(fb, &ev);
+}
+
+/* Source settings of a wireless phone return in the next session, even though
+ * its address and port have changed. */
+static void test_settings_survive_restart(void)
+{
+    static TdcFakeBackend fb;
+    static TdcConfig saved;
+    const TdcStateSnapshot *snap;
+    const TdcFakeSubmittedRequest *req;
+    TdcController *ctrl;
+    TdcDevice wifi = phone(TDC_TRANSPORT_WIFI, "192.168.1.50:41235", 7u);
+
+    tdc_fake_backend_init(&fb);
+    ctrl = tdc_controller_create(&fb.base);
+    load_config(ctrl, &fb, NULL);
+    list_devices(ctrl, &fb, &wifi, 1u);
+    snap = tdc_controller_snapshot(ctrl);
+    assert(snap->has_selection);
+    assert(!snap->config_state.dirty); /* Nothing was edited yet. */
+
+    TdcCommand cmd = { .kind = TDC_CMD_PATCH_SETTING, .issued_at_us = 5000u };
+    cmd.data.patch.setting = TDC_SETTING_AUDIO_SOURCE;
+    cmd.data.patch.value.audio_source = TDC_AUDIO_PHONE_MIC;
+    assert(tdc_controller_dispatch(ctrl, &cmd) == TDC_OK);
+    cmd.data.patch.setting = TDC_SETTING_OUTPUT_ROTATION;
+    cmd.data.patch.value.rotation = TDC_ROTATION_90;
+    assert(tdc_controller_dispatch(ctrl, &cmd) == TDC_OK);
+    assert(snap->config_state.dirty);
+
+    TdcCommand save = { .kind = TDC_CMD_SAVE_CONFIG, .issued_at_us = 6000u };
+    assert(tdc_controller_dispatch(ctrl, &save) == TDC_OK);
+    req = tdc_fake_backend_last_request(&fb);
+    assert(req->kind == TDC_REQ_SAVE_CONFIG);
+    assert(req->data.config_save.config.device_count == 1u);
+    saved = req->data.config_save.config;
+    tdc_controller_destroy(ctrl);
+    tdc_fake_backend_destroy(&fb);
+
+    tdc_fake_backend_init(&fb);
+    ctrl = tdc_controller_create(&fb.base);
+    load_config(ctrl, &fb, &saved);
+    wifi = phone(TDC_TRANSPORT_WIFI, "192.168.1.63:37999", 1u);
+    list_devices(ctrl, &fb, &wifi, 1u);
+    snap = tdc_controller_snapshot(ctrl);
+    assert(snap->has_selection && !snap->config_state.dirty);
+    assert(snap->profiles.draft.value.audio_source == TDC_AUDIO_PHONE_MIC);
+    assert(snap->composition.transform.rotation == TDC_ROTATION_90);
+    tdc_controller_destroy(ctrl);
+    tdc_fake_backend_destroy(&fb);
+
+    /* The same phone on both transports stays unambiguous. */
+    TdcDevice both[2] = { wifi, phone(TDC_TRANSPORT_USB, "R5CX123456", 2u) };
+    tdc_fake_backend_init(&fb);
+    ctrl = tdc_controller_create(&fb.base);
+    load_config(ctrl, &fb, &saved);
+    list_devices(ctrl, &fb, both, 2u);
+    snap = tdc_controller_snapshot(ctrl);
+    size_t index;
+    assert(tdc_state_selected_device(snap, &index) == TDC_OK);
+    assert(snap->devices.devices[index].transport.kind == TDC_TRANSPORT_USB);
+    tdc_controller_destroy(ctrl);
+    tdc_fake_backend_destroy(&fb);
+}
+
 int main(void)
 {
+    test_settings_survive_restart();
+
     TdcFakeBackend fb;
     tdc_fake_backend_init(&fb);
 

@@ -12,9 +12,9 @@ Open **Mixer** with **Ctrl+5**. Each scene controls which sources feed **TuxDroi
 1. In **Capture → Audio → Source**, select **Phone microphone** if you want voice audio. Start capture. If the app marks the change **Restart**, restart capture to apply it.
 2. Open **Mixer**. The initial **Default** scene contains only the phone channel. To keep it unchanged, choose **New scene**, enter a name and leave **Copy current mix** checked.
 3. Choose **Add input** and select a supported source. Newly added channels start muted in the UI. Click **Unmute**, then set the channel gain. **Mix options** can lower the other inputs when the phone signal crosses the voice threshold.
-4. In Discord, OBS or your browser, choose **TuxDroid Microphone** and **TuxDroid Camera**. Selecting the physical piano directly bypasses TuxDroid's mixer. Open the receiving app's audio input to activate the meters.
-5. Play or speak at performance volume. Adjust individual gains before raising the master. The default peak limiter caps the output at −1 dBFS. **Mute all** and **Ctrl+M** gate every input, even when you recall a different scene.
-6. Press **Ctrl+S** to save. With Mixer open, use **Alt+1** through **Alt+9** to recall a scene. A dot marks unsaved changes. Switching scenes keeps edits in memory until you exit. The first saved scene opens at startup.
+4. In Discord, OBS or your browser, choose **TuxDroid Microphone** and **TuxDroid Camera**. Selecting the physical piano directly bypasses TuxDroid's mixer.
+5. Play or speak at performance volume. An input's meter shows its level whenever the source is connected, even while capture is stopped, nothing is receiving or the channel is muted. A muted channel's meter is grey. The phone needs a running capture. Adjust individual gains before raising the master. The default peak limiter caps the output at −1 dBFS. **Mute all** and **Ctrl+M** gate every input, even when you recall a different scene.
+6. Press **Ctrl+S** to save. With Mixer open, use **Alt+1** through **Alt+9** to recall a scene. A dot marks unsaved changes. Switching scenes keeps edits in memory. If you close the app with unsaved scenes, it asks whether to save them. The scene you used last opens at startup.
 
 Use **…** next to **New scene** to rename, duplicate, revert or delete a scene. The app saves scenes in `$XDG_CONFIG_HOME/tuxdroid-capture/scenes.json`, normally under `~/.config`.
 
@@ -26,7 +26,16 @@ Use **…** next to **New scene** to rename, duplicate, revert or delete a scene
 | Roland Digital Piano | `roland` | PipeWire source name beginning with `alsa_input.usb-Roland_Roland_Digital_Piano-` |
 | Laptop microphone | `laptop` | PCI audio source with “Digital Microphone” in its description |
 
-External input matching requires exactly one matching device. TuxDroid leaves a missing or ambiguous channel silent and keeps the system defaults unchanged. Reconnect a lost input and click **Refresh routes**. See [troubleshooting](TROUBLESHOOTING.md#audio-is-silent-or-choppy) if the signal is missing.
+External input matching requires exactly one matching device. TuxDroid leaves a missing or ambiguous channel silent and keeps the system defaults unchanged. The piano and the laptop microphone stay open while they are in the current scene, so the meters work and unmuting is immediate. Remove a channel, or use a scene without it, to release the device.
+
+| Status | Meaning |
+|---|---|
+| **Not connected** | No matching device. The channel connects by itself once the device appears. |
+| **Several found** | More than one device matches. Disconnect the others. |
+| **Turned off** | The piano is plugged in, but its profile is **Off** in the system's sound settings. |
+| **Disconnected** | An unmuted input dropped out during capture. Reconnect it and choose **Refresh routes**. |
+
+**Refresh routes** also turns on a piano that is **Turned off**. It prefers a profile that only records. If the system offers just **Pro Audio**, the piano appears as an output as well. The change is not stored, so the system may turn the piano off again after a replug. See [troubleshooting](TROUBLESHOOTING.md#audio-is-silent-or-choppy) if the signal is missing.
 
 ### Manual timing
 

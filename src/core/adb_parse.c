@@ -996,6 +996,47 @@ TdcError tdc_adb_parse_devices(const char text[],
     return TDC_OK;
 }
 
+TdcError tdc_adb_parse_hardware_serial(const char text[],
+                                       size_t length,
+                                       TdcDeviceId *out_identity)
+{
+    static const char *const placeholders[] = {
+        "unknown", "null", "0123456789ABCDEF", "0123456789abcdef"
+    };
+    AdbSpan input = { text, length };
+    AdbSpan line;
+    TdcDeviceId identity = {0};
+    TdcError error;
+    size_t i;
+
+    if (out_identity == NULL) {
+        return TDC_ERR_INVALID_ARGUMENT;
+    }
+    *out_identity = identity;
+    error = adb_input(text, length);
+    if (error != TDC_OK) {
+        return error;
+    }
+    if (!adb_next_line(&input, &line) || input.length != 0) {
+        return TDC_ERR_MALFORMED;
+    }
+    for (i = 0; i < sizeof(placeholders) / sizeof(placeholders[0]); ++i) {
+        if (adb_equal(line, placeholders[i])) {
+            return TDC_ERR_MALFORMED;
+        }
+    }
+    for (i = 0; i < line.length && line.data[i] == '0'; ++i) {
+    }
+    if (i == line.length || adb_placeholder_serial(line)) {
+        return TDC_ERR_MALFORMED;
+    }
+    error = adb_identifier(line, identity.value, sizeof(identity.value));
+    if (error == TDC_OK) {
+        *out_identity = identity;
+    }
+    return error;
+}
+
 static TdcMdnsServiceType adb_service_type(AdbSpan type)
 {
     if (adb_suffix(type, ".")) {

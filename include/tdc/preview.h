@@ -107,8 +107,9 @@ void tdc_preview_mailbox_invalidate(TdcPreviewMailbox *mailbox,
                                     TdcGeneration min_video_epoch,
                                     TdcGeneration min_preview_vis_gen);
 
-/* Consumer takes a new ref to the latest eligible frame matching expected_token
- * (returns NULL if none or if fenced out). Caller releases via unref(). */
+/* Consumer takes a new ref to the latest eligible frame of the same stream as
+ * expected_token, whatever its composition revision (returns NULL if none or if
+ * fenced out). Caller releases via unref(). */
 TdcPreviewFrame *tdc_preview_mailbox_acquire(TdcPreviewMailbox *mailbox,
                                              TdcPreviewToken expected_token);
 

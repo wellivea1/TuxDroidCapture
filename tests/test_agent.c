@@ -39,6 +39,17 @@ TdcError tdc_ui_dispatch(TdcUiApp *app, const TdcCommand *cmd)
     return TDC_OK;
 }
 
+static TdcUiApp ui;
+
+/* Hooks for agent_e2e.py. */
+void tdc_test_live(int live)
+{
+    snap.explicit_start_active = snap.publication.session_live = live != 0;
+    snap.session = live ? TDC_SESSION_LIVE : TDC_SESSION_STOPPED;
+    tdc_outputs_set_audio_gate(mgr, live != 0, true);
+}
+int tdc_test_unsaved(void) { return ui.mixer_unsaved; }
+
 static void *producer(void *unused)
 {
     (void)unused;
@@ -109,14 +120,71 @@ static void test_dsp(void)
     free(out);
 }
 
+/* Meters run without a consumer, and through every gate. */
+static void test_meters(void)
+{
+    TdcOutputManager *out = calloc(1, sizeof(*out));
+    TdcMixer *m;
+    int16_t in[960], res[960];
+    unsigned level[6], peak[8];
+    uint64_t now = tdc_clock_monotonic_ns();
+    assert(out);
+    m = &out->mic.mix;
+    tdc_audio_ring_init(&out->mic.ring);
+    tdc_mix_init(m);
+    tdc_outputs_set_audio_gate(out, true, true);
+    int config[13] = {1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    tdc_mix_config(out, config);
+    for (int i = 0; i < 960; i++)
+        in[i] = i & 1 ? -2000 : 8000;
+
+    tdc_audio_ring_push(&out->mic.ring, in, 960, now);
+    tdc_input_levels(out, level);
+    assert(level[0] == 8000 && level[1] == 2000 && !level[2] && !level[3]);
+    tdc_mix_levels(out, peak);
+    tdc_mix_levels(out, peak);
+    tdc_audio_ring_push(&out->mic.ring, in, 960, now);
+    tdc_mix_levels(out, peak);
+    assert(peak[0] == 8000 && peak[6] == 8000 && peak[7] == 2000);
+    assert(!m->last_live_ns); /* Nobody listened, so the microphone was not live. */
+    assert(!tdc_audio_ring_level(&out->mic.ring) && !out->mic.ring.underrun_samples);
+
+    /* Muted and stopped inputs still show what arrives, but reach no mix. */
+    tdc_outputs_set_muted(out, true);
+    tdc_audio_ring_push(&out->mic.ring, in, 960, now);
+    tdc_audio_ring_meter(&m->external[0], in, 960);
+    tdc_input_levels(out, level);
+    assert(level[0] == 8000 && level[2] == 8000 && level[3] == 2000);
+    tdc_mix_levels(out, peak);
+    assert(!peak[0] && !peak[2] && !peak[6] && !tdc_audio_ring_level(&m->external[0]));
+    tdc_outputs_set_muted(out, false);
+
+    /* A new consumer starts clean, and owns the mix while it runs. */
+    tdc_audio_ring_push(&out->mic.ring, in, 960, now);
+    tdc_mix_process(out, res, 192, tdc_clock_monotonic_ns());
+    tdc_audio_ring_push(&out->mic.ring, in, 960, now);
+    assert(tdc_mix_process(out, res, 192, tdc_clock_monotonic_ns()));
+    unsigned queued = tdc_audio_ring_level(&out->mic.ring);
+    assert(queued);
+    tdc_mix_levels(out, peak);
+    assert(tdc_audio_ring_level(&out->mic.ring) == queued);
+
+    /* Clock drift on a local input is trimmed before it becomes latency. */
+    for (int i = 0; i < 14; i++)
+        tdc_audio_ring_push(&m->external[0], in, 960, now);
+    tdc_mix_process(out, res, 192, tdc_clock_monotonic_ns());
+    assert(tdc_audio_ring_level(&m->external[0]) == 480);
+    free(out);
+}
+
 int main(int argc, char **argv)
 {
     test_dsp();
+    test_meters();
     if (argc == 1)
         return 0;
     assert(!strcmp(argv[1], "--private-graph"));
     gtk_init();
-    TdcUiApp ui = {0};
     ui.window = (GtkApplicationWindow *)gtk_window_new();
     ui.mixer_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     ui.action_band = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);

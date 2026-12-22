@@ -33,6 +33,20 @@ static void test_adb_parsers_and_correlator(void)
     assert(devs.devices[1].state == TDC_DEV_UNAUTHORIZED);
     assert(devs.devices[1].transport.kind == TDC_TRANSPORT_WIFI);
 
+    /* The phone's own serial identifies a wireless transport. Values shared by
+     * many phones must never select another phone's saved settings. */
+    TdcDeviceId hw;
+    assert(tdc_adb_parse_hardware_serial("R5CX9999999\r\n", 13u, &hw) == TDC_OK);
+    assert(strcmp(hw.value, "R5CX9999999") == 0);
+    static const char *const bad_serials[] = {
+        "", "\n", "unknown\n", "0000000000\n", "0123456789ABCDEF\n",
+        "????????\n", "two words\n", "error: closed\nR5CX9999999\n",
+    };
+    for (size_t i = 0u; i < sizeof(bad_serials) / sizeof(bad_serials[0]); ++i) {
+        assert(tdc_adb_parse_hardware_serial(bad_serials[i], strlen(bad_serials[i]), &hw) != TDC_OK);
+        assert(hw.value[0] == '\0');
+    }
+
     /* Endpoint strict parser (IPv4, IPv6, invalid rejection) */
     TdcEndpoint ep;
     assert(tdc_adb_parse_endpoint("192.168.1.50:41235", 18u, &ep) == TDC_OK);

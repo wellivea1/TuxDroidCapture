@@ -51,6 +51,19 @@ void tdc_agent_state(uint64_t *out)
     out[11] = outputs->mic.mix.external[1].underrun_samples;
 }
 
+void tdc_agent_unsaved(int unsaved)
+{
+    ui->mixer_unsaved = unsaved != 0;
+}
+
+static bool save_scenes(void)
+{
+    int gil = PyGILState_Ensure();
+    PyRun_SimpleStringFlags("mixer.save()", NULL);
+    PyGILState_Release(gil);
+    return !ui->mixer_unsaved;
+}
+
 void tdc_agent_mute(int muted)
 {
     TdcCommand cmd = {.kind = TDC_CMD_PATCH_SETTING};
@@ -59,10 +72,17 @@ void tdc_agent_mute(int muted)
     tdc_ui_dispatch(ui, &cmd);
 }
 
+/* A connected input is always metered. Its audio is queued for the mix only
+   during a live, unmuted session, and only while its own channel is open. */
 static void push(void *target, const int16_t *pcm, uint32_t count, uint64_t now)
 {
-    if (outputs->mic.ring.session_live && !outputs->mic.ring.muted)
+    TdcMixer *m = &outputs->mic.mix;
+    unsigned channel = target == &m->external[0] ? 1 : 2;
+    if (outputs->mic.ring.session_live && !outputs->mic.ring.muted &&
+        (uint32_t)m->controls[channel])
         tdc_audio_ring_push(target, pcm, count, now);
+    else
+        tdc_audio_ring_meter(target, pcm, count);
 }
 
 void *tdc_agent_input(unsigned i, const char *serial)
@@ -74,6 +94,7 @@ void *tdc_agent_input(unsigned i, const char *serial)
         tdc_pw_receiver_stop(inputs[i]);
         inputs[i] = NULL;
         atomic_store(&ring->last_write_ns, 0);
+        tdc_audio_ring_take_meter(ring, (uint32_t[2]){0});
         atomic_fetch_add(&outputs->mic.mix.fence, 1);
     }
     if (serial)
@@ -125,7 +146,9 @@ void tdc_agent_start(TdcUiApp *app, TdcLinuxBackend *backend)
                                  encoded, (size_t)app->window, (size_t)app->mixer_page,
                                  (size_t)app->action_band, (size_t)outputs);
     started = PyRun_SimpleStringFlags(code, NULL) == 0;
-    if (!started)
+    if (started)
+        app->save_mixer = save_scenes;
+    else
         g_warning("Mixer and agent integration unavailable");
     PyEval_SaveThread();
     g_free(encoded);
@@ -141,6 +164,7 @@ void tdc_agent_stop(void)
         int gil = PyGILState_Ensure();
         PyRun_SimpleStringFlags("mixer.stop()", NULL);
         PyGILState_Release(gil);
+        ui->save_mixer = NULL;
         started = false;
     }
     if (outputs)

@@ -1002,10 +1002,11 @@ static void diagnostics_choose_file(DiagnosticsPage *page, bool trace)
     now = g_date_time_new_now_local();
     stamp = now != NULL
         ? g_date_time_format(now, "%Y%m%d-%H%M%S") : NULL;
-    filename = g_strdup_printf("TuxDroid-%s-%s.%s",
+    /* A trace is a folder of CSV files. */
+    filename = g_strdup_printf("TuxDroid-%s-%s%s",
                                trace ? "timing" : "diagnostics",
                                stamp != NULL ? stamp : "report",
-                               trace ? "csv" : "txt");
+                               trace ? "" : ".txt");
 
     gtk_file_dialog_set_initial_name(dialog, filename);
 

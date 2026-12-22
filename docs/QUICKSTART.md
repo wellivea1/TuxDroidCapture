@@ -51,6 +51,7 @@ Make sure your phone and Linux PC are on the same local network, then open the *
 2. Choose **Camera** (to use your phone's lenses) or **Screen** (to share your phone's display).
 3. To use the phone mic, set **Source settings → Audio → Source** to **Phone microphone** before starting. Enabling a mixer channel alone cannot start Android audio capture.
 4. Click **Start Capture**.
+5. To keep your choices for next time, click **Save settings** under the source settings.
 
 ---
 

@@ -37,6 +37,12 @@ with tempfile.TemporaryDirectory() as tmp:
     library.sync(video=50, save=True)
     assert library.sync()["inputs"]["roland"]["relative_to_video_ms"] == -27
     assert Scenes(path).saved["Live"]["master_db"] == 0
+    # The scene in use comes back, and a damaged note about it is harmless.
+    assert library.unsaved() == ["Live"] and Scenes(path).active == "Live"
+    path.with_name("mixer.json").write_text('{"active":"Gone"}')
+    assert Scenes(path).active == "Default"
+    path.with_name("mixer.json").write_text("[")
+    assert Scenes(path).active == "Default"
     assert library.dirty("Live")
     for bad in (2001, True, -4):
         try:

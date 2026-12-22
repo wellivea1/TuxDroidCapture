@@ -251,8 +251,10 @@ uint8_t *tdc_outputs_begin_video_slot(TdcOutputManager *mgr,
         return NULL;
     }
     TdcPwCamera *cam = &mgr->camera;
-    uint32_t pub = atomic_load_explicit(&cam->published_slot, memory_order_acquire);
-    uint32_t rdr = atomic_load_explicit(&cam->rt_reading_slot, memory_order_acquire);
+    /* Pairs with the claim in on_camera_process(): a store followed by a load of
+     * the other variable on both sides needs one total order. */
+    uint32_t pub = atomic_load(&cam->published_slot);
+    uint32_t rdr = atomic_load(&cam->rt_reading_slot);
 
     uint32_t pick = cam->next_write_slot % TDC_PW_VIDEO_SLOTS;
     for (uint32_t tries = 0u; tries < TDC_PW_VIDEO_SLOTS; ++tries) {
@@ -305,7 +307,7 @@ bool tdc_outputs_commit_video_slot(TdcOutputManager *mgr,
     slot->sequence = sequence;
     slot->pts_ns = (pts_ns != 0u) ? pts_ns : tdc_clock_monotonic_ns();
 
-    atomic_store_explicit(&cam->published_slot, slot_idx, memory_order_release);
+    atomic_store(&cam->published_slot, slot_idx);
     if (atomic_load_explicit(&cam->streaming, memory_order_acquire)
         && cam->frame_event != NULL && mgr->loop != NULL) {
         (void)pw_loop_signal_event(pw_thread_loop_get_loop(mgr->loop), cam->frame_event);

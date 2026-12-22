@@ -25,16 +25,19 @@ typedef struct TdcCaptureTimingRow {
     double   source_gap_ms; /* NaN if first frame */
     uint64_t queue_dropped;
     uint64_t queue_late;
+    double   source_pts_ms;
+    double   target_ms;     /* Scheduled publication */
+    uint64_t queued;        /* Decoded frames waiting behind this one */
 } TdcCaptureTimingRow;
 
 typedef struct TdcPreviewTimingRow {
     uint64_t session;
     uint64_t frame;
-    bool     ok;
+    bool     ok;               /* The compositor confirmed presentation */
     double   copy_start_ms;
     double   copy_end_ms;
-    double   present_start_ms;
-    double   present_end_ms;
+    double   present_start_ms; /* Start of the GTK frame that drew it */
+    double   present_end_ms;   /* Reported presentation time */
 } TdcPreviewTimingRow;
 
 TdcTimingCsv *tdc_timing_csv_open(const char *directory);

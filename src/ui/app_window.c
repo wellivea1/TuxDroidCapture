@@ -53,6 +53,12 @@ struct TdcUiShell {
     bool refresh_again;
     bool shutdown_sent;
     bool window_closed;
+
+    GtkWindow *save_prompt;
+    bool saving_config;
+    bool close_after_save;
+    bool close_confirmed;
+    guint close_source;
 };
 
 static const char *const page_names[TDC_UI_PAGE_COUNT] = {
@@ -1809,6 +1815,13 @@ static void announce_changes(TdcUiApp *app,
             store_notice(app, announcement, TDC_TONE_SUCCESS);
         }
 
+        if (announcement == NULL && shell->saving_config
+            && !snap->config_state.save_in_progress
+            && snap->config_state.save_error == TDC_OK) {
+            announcement = "Settings saved.";
+            store_notice(app, announcement, TDC_TONE_SUCCESS);
+        }
+
         if (announcement == NULL && shell->last_adb != pres->adb) {
             if (pres->adb == TDC_ADB_STATUS_CONNECTED) {
                 announcement = "Device connected and authorized.";
@@ -1822,11 +1835,66 @@ static void announce_changes(TdcUiApp *app,
     shell->last_adb = pres->adb;
     shell->last_mic = pres->mic;
     shell->last_pairing = snap->pairing.stage;
+    shell->saving_config = snap->config_state.save_in_progress;
     shell->initialized = true;
 
     if (announcement != NULL) {
         gtk_accessible_announce(GTK_ACCESSIBLE(app->root),
                                 announcement, priority);
+    }
+}
+
+void tdc_ui_save_settings(TdcUiApp *app)
+{
+    TdcCommand cmd = { .kind = TDC_CMD_SAVE_CONFIG };
+
+    (void)tdc_ui_dispatch(app, &cmd);
+}
+
+const char *tdc_ui_save_status(const TdcStateSnapshot *snap,
+                               const TdcPresentation *pres,
+                               TdcStatusTone *tone)
+{
+    const TdcConfigState *config = &snap->config_state;
+
+    if (pres->config_write_protected) {
+        *tone = TDC_TONE_WARNING;
+        return "Configuration is write-protected.";
+    }
+    if (config->save_in_progress) {
+        *tone = TDC_TONE_INFO;
+        return "Saving settings…";
+    }
+    if (config->save_error != TDC_OK) {
+        *tone = TDC_TONE_ERROR;
+        return tdc_ui_error_label(config->save_error);
+    }
+    *tone = TDC_TONE_NEUTRAL;
+    return config->dirty ? "Unsaved changes" : "";
+}
+
+static gboolean close_saved_window(gpointer user_data)
+{
+    TdcUiApp *app = user_data;
+
+    app->shell->close_source = 0u;
+    /* Anything edited while the save was running prompts again. */
+    gtk_window_close(GTK_WINDOW(app->window));
+    return G_SOURCE_REMOVE;
+}
+
+/* Finish a close that is waiting for the asynchronous configuration save. */
+static void continue_close(TdcUiApp *app, const TdcStateSnapshot *snap)
+{
+    TdcUiShell *shell = app->shell;
+
+    if (!shell->close_after_save || snap->config_state.save_in_progress) {
+        return;
+    }
+    shell->close_after_save = false;
+    /* A failed save keeps the window open, with the reason in the action band. */
+    if (snap->config_state.save_error == TDC_OK && shell->close_source == 0u) {
+        shell->close_source = g_idle_add(close_saved_window, app);
     }
 }
 
@@ -1897,6 +1965,7 @@ void tdc_ui_refresh_all(TdcUiApp *app)
         }
 
         tdc_ui_preview_widget_sync(app, snap, &pres);
+        continue_close(app, snap);
 
         app->syncing = false;
     } while (shell->refresh_again && !app->closing);
@@ -2558,6 +2627,16 @@ static void save_geometry(TdcUiApp *app)
     g_key_file_unref(file);
 }
 
+static void close_save_prompt(TdcUiShell *shell)
+{
+    GtkWindow *prompt = shell->save_prompt;
+
+    shell->save_prompt = NULL;
+    if (prompt != NULL) {
+        gtk_window_destroy(prompt);
+    }
+}
+
 static void begin_shutdown(TdcUiApp *app)
 {
     TdcUiShell *shell = app->shell;
@@ -2581,6 +2660,13 @@ static void begin_shutdown(TdcUiApp *app)
     app->closing = true;
     stop_notifications(shell);
 
+    if (shell->close_source != 0u) {
+        g_source_remove(shell->close_source);
+        shell->close_source = 0u;
+    }
+
+    close_save_prompt(shell);
+
     if (shell->notice_source != 0u) {
         g_source_remove(shell->notice_source);
         shell->notice_source = 0u;
@@ -2603,11 +2689,196 @@ static void begin_shutdown(TdcUiApp *app)
     tdc_ui_theme_destroy(app);
 }
 
+enum { SAVE_PROMPT_CANCEL, SAVE_PROMPT_DISCARD, SAVE_PROMPT_SAVE };
+
+static void on_save_choice(GtkButton *button, gpointer user_data)
+{
+    TdcUiApp *app = user_data;
+    TdcUiShell *shell = app->shell;
+    const TdcConfigState *config;
+    int choice = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "choice"));
+
+    close_save_prompt(shell);
+
+    if (choice == SAVE_PROMPT_DISCARD) {
+        shell->close_confirmed = true;
+        gtk_window_close(GTK_WINDOW(app->window));
+        return;
+    }
+    if (choice != SAVE_PROMPT_SAVE) {
+        return;
+    }
+
+    if (app->mixer_unsaved
+        && (app->save_mixer == NULL || !app->save_mixer())) {
+        tdc_ui_notice(app, "The mixer scenes could not be saved.",
+                      TDC_TONE_ERROR);
+        return;
+    }
+
+    config = &tdc_controller_snapshot(app->controller)->config_state;
+    if (config->dirty && !config->save_in_progress) {
+        tdc_ui_save_settings(app);
+    }
+    if (config->save_in_progress) {
+        shell->close_after_save = true;
+    } else if (!config->dirty) {
+        gtk_window_close(GTK_WINDOW(app->window));
+    }
+    /* Otherwise the save was refused. The action band shows why. */
+}
+
+static gboolean on_save_prompt_close(GtkWindow *window, gpointer user_data)
+{
+    TdcUiApp *app = user_data;
+
+    (void)window;
+
+    app->shell->save_prompt = NULL;
+    return FALSE; /* GTK destroys it. */
+}
+
+static gboolean on_save_prompt_key(GtkEventControllerKey *keys, guint key,
+                                   guint code, GdkModifierType state,
+                                   gpointer user_data)
+{
+    (void)keys;
+    (void)code;
+    (void)state;
+
+    if (key != GDK_KEY_Escape) {
+        return GDK_EVENT_PROPAGATE;
+    }
+    gtk_window_close(GTK_WINDOW(user_data));
+    return GDK_EVENT_STOP;
+}
+
+/* Built like the Test input window, so it follows the app's own theme. */
+static void present_save_prompt(TdcUiApp *app, const char *heading,
+                                const char *detail, bool can_save)
+{
+    static const char *const captions[] = { "Cancel", "Discard", "Save" };
+    TdcUiShell *shell = app->shell;
+    GtkWindow *window = g_object_new(GTK_TYPE_WINDOW, "accessible-role",
+                                     GTK_ACCESSIBLE_ROLE_ALERT_DIALOG, NULL);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *title = gtk_label_new(heading);
+    GtkWidget *text = gtk_label_new(detail);
+    GtkEventController *keys = gtk_event_controller_key_new();
+    GtkWidget *initial = NULL;
+    int focus = can_save ? SAVE_PROMPT_SAVE : SAVE_PROMPT_CANCEL;
+
+    gtk_widget_add_css_class(title, "td-page-title");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_label_set_xalign(GTK_LABEL(text), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(text), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(text), 48);
+    gtk_widget_set_margin_top(content, 16);
+    gtk_widget_set_margin_bottom(content, 16);
+    gtk_widget_set_margin_start(content, 16);
+    gtk_widget_set_margin_end(content, 16);
+    gtk_box_append(GTK_BOX(content), title);
+    gtk_box_append(GTK_BOX(content), text);
+
+    gtk_widget_add_css_class(footer, "td-page-footer");
+    gtk_box_append(GTK_BOX(root), content);
+    gtk_box_append(GTK_BOX(root), footer);
+
+    for (int i = SAVE_PROMPT_CANCEL; i <= (can_save ? SAVE_PROMPT_SAVE
+                                                    : SAVE_PROMPT_DISCARD); ++i) {
+        GtkWidget *button = gtk_button_new_with_label(captions[i]);
+
+        g_object_set_data(G_OBJECT(button), "choice", GINT_TO_POINTER(i));
+        g_signal_connect(button, "clicked", G_CALLBACK(on_save_choice), app);
+        gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
+        if (i == SAVE_PROMPT_CANCEL) {
+            gtk_widget_set_hexpand(button, TRUE);
+            gtk_widget_set_halign(button, GTK_ALIGN_END);
+        } else if (i == SAVE_PROMPT_SAVE) {
+            gtk_widget_add_css_class(button, "suggested-action");
+        }
+        gtk_box_append(GTK_BOX(footer), button);
+        if (i == focus) {
+            initial = button;
+        }
+    }
+
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_save_prompt_key), window);
+    gtk_widget_add_controller(GTK_WIDGET(window), keys);
+
+    gtk_window_set_title(window, heading);
+    gtk_window_set_icon_name(window, "io.github.wellivea1.TuxDroidCapture");
+    gtk_window_set_transient_for(window, GTK_WINDOW(app->window));
+    gtk_window_set_destroy_with_parent(window, TRUE);
+    gtk_window_set_modal(window, TRUE);
+    gtk_window_set_resizable(window, FALSE);
+    gtk_window_set_child(window, root);
+    gtk_window_set_default_widget(window, initial);
+    gtk_window_set_focus(window, initial);
+    tdc_ui_theme_style_window(app, window);
+
+    gtk_accessible_update_relation(GTK_ACCESSIBLE(window),
+                                   GTK_ACCESSIBLE_RELATION_LABELLED_BY, title, NULL,
+                                   GTK_ACCESSIBLE_RELATION_DESCRIBED_BY, text, NULL,
+                                   -1);
+
+    g_signal_connect(window, "close-request",
+                     G_CALLBACK(on_save_prompt_close), app);
+    shell->save_prompt = window;
+    gtk_window_present(window);
+}
+
+/* Returns false when closing would lose nothing. */
+static bool prompt_unsaved(TdcUiApp *app)
+{
+    TdcUiShell *shell = app->shell;
+    const TdcStateSnapshot *snap = tdc_controller_snapshot(app->controller);
+    TdcPresentation pres = tdc_controller_presentation(app->controller);
+    bool settings = snap->config_state.dirty;
+    bool blocked = settings && pres.config_write_protected;
+    const char *detail;
+
+    if (shell->close_confirmed || (!settings && !app->mixer_unsaved)) {
+        return false;
+    }
+    if (shell->save_prompt != NULL || shell->close_after_save) {
+        return true;
+    }
+
+    if (blocked) {
+        detail = app->mixer_unsaved
+            ? "The configuration is write-protected, so your settings cannot be "
+              "saved. Cancel to save your mixer scenes first."
+            : "The configuration is write-protected, so your settings cannot be "
+              "saved.";
+    } else if (settings && app->mixer_unsaved) {
+        detail = "Your settings and mixer scenes have unsaved changes. "
+                 "They will be lost if you discard them.";
+    } else if (settings) {
+        detail = "Your settings have unsaved changes. "
+                 "They will be lost if you discard them.";
+    } else {
+        detail = "Your mixer scenes have unsaved changes. "
+                 "They will be lost if you discard them.";
+    }
+
+    present_save_prompt(app, blocked ? "Close without saving?"
+                                     : "Save changes before closing?",
+                        detail, !blocked);
+    return true;
+}
+
 static gboolean on_close_request(GtkWindow *window, gpointer user_data)
 {
     TdcUiApp *app = user_data;
 
     (void)window;
+
+    if (!app->closing && prompt_unsaved(app)) {
+        return TRUE;
+    }
 
     if (!app->closing) {
         begin_shutdown(app);

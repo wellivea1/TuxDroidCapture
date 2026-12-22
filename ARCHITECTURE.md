@@ -193,7 +193,7 @@ Upstream `scrcpy`'s `app/src/cli.c` disables both video and audio streams when `
               + target_playout_delay
               + bounded_clock_correction
   ```
-  - Initialized from the first valid decoded frame's readiness time; `target_playout_delay` starts at `1 * period` (Smooth) or `0` (Minimum) and adapts *slowly* based on smoothed decode+composition cost so 60 FPS / 4K decode spikes do not starve the budget.
+  - Initialized from the first valid decoded frame's readiness time; `target_playout_delay` starts at 18 ms (Smooth) or `0` (Minimum). In Smooth mode it covers the slowest transit + decode + composition time of the last 8 s or so, plus 1.5 ms, because a frame that is not finished by its deadline is a visible hitch. A single stall in that window is caught up with instead of being buffered for. The delay grows with a late frame, or by at most 3% of a period per frame, and shrinks by at most 0.4%.
   - Uses **absolute** `CLOCK_MONOTONIC` deadlines via `timerfd_create(..., TFD_CLOEXEC | TFD_NONBLOCK)` + `TIMER_ABSTIME` + `eventfd` cancellation in `poll(2)`.
   - Distinguishes **first-frame startup timeout** (15 s), **camera freshness timeout**, **variable-rate static screen pauses** (re-anchoring only on verified pause/discontinuity, not blindly resetting on every 250 ms screen pause), **bounded decoded-frame dropping under overload** (depth 2), and **compressed-stream decoder keyframe resync**.
 - **Shared A/V clock alignment (`src/media/av_clock.c`):**
@@ -270,7 +270,7 @@ Every async operation carries and validates an explicit dependency tuple—stale
 - **Capability probe:** `(transport_key, transport_incarnation, probe_rev)`
 - **Wireless pairing:** `(pair_op_rev, discovery_gen, target_endpoint_id)`
 - **Session startup:** `(session_gen, launch_plan_rev)`
-- **Preview submission:** `(session_gen, video_epoch, composition_rev, preview_vis_gen)`
+- **Preview submission:** `(session_gen, video_epoch, composition_rev, preview_vis_gen)`. A frame with an older `composition_rev` is still shown, so that zooming and panning never blank the preview
 - **PipeWire video buffer:** `(session_gen, video_epoch, negotiated_format_gen)`
 - **Local receiver result:** `(test_rev, tested_node_id, tested_session_gen)`
 
@@ -279,10 +279,12 @@ Every async operation carries and validates an explicit dependency tuple—stale
 ### 7.3 Normative Settings Application & Persistence Matrix (Reconciled with `docs/UI_SPEC.md §5.5`)
 Maintain separate **draft → validated requested → pending application → effective** records; older restart completions never overwrite newer drafts:
 
+Persisted settings are written only by **Save settings** (Capture or Settings page) or by **Save** in the prompt that appears when the window closes with unsaved changes. Per-device settings are keyed by the hardware serial. A Wi-Fi phone's serial is read once per connection with `getprop ro.serialno`, because its ADB serial is an address that changes.
+
 | Setting | Application Timing | Persistence (`config.toml`) |
 | --- | --- | --- |
 | Device / Video source | **Stop required** | Per-device `last_kind`, last selected identity |
-| Camera/Display, Profile, Size, FPS, Orientation, Codec, Bitrate, Encoder, Hardware zoom, Audio source (`Off`/`Phone mic`) | **Restart** (coalesced ~400 ms while running; saved immediately while idle) | Per-device `[devices.<id>.camera]` / `[devices.<id>.screen]` |
+| Camera/Display, Profile, Size, FPS, Orientation, Codec, Bitrate, Encoder, Hardware zoom, Audio source (`Off`/`Phone mic`) | **Restart** (coalesced ~400 ms while running) | Per-device `[devices.<id>.camera]` / `[devices.<id>.screen]` |
 | Output rotation, Framing, Mirror, Digital zoom & pan | **Live** | Rotation/Framing/Mirror persisted per device; Zoom/Pan session-transient (reset `1.00×` on launch) |
 | Preview scaling / Output scaling | **Live, strictly independent** | `[video]` `preview_scaler`, `output_scaler` |
 | Mute output | **Live (immediate RT gate)** | Session-scoped: survives source restarts & reconnects; resets to unmuted on explicit Stop→Start and relaunch |

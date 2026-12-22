@@ -17,12 +17,19 @@ TuxDroid Capture separates **live adjustments** (which apply immediately without
 
 ---
 
+## Saving your settings
+
+Changes apply right away, but they are kept for the next session only when you save them. **Save settings** appears under the source settings in **Capture** as soon as something changes, and is always available in **Settings**. Camera, audio source, rotation, framing and mirror are remembered per phone, over USB and Wi-Fi. If you close the app with unsaved settings or mixer scenes, it asks whether to save them.
+
+---
+
 ## Mixer controls
 
 Open **Mixer** with **Ctrl+5**. The scene selector recalls a saved mix, **New scene** copies the current settings or starts empty, and **…** beside it provides rename, duplicate, revert and delete. A dot marks unsaved changes.
 
 | Control | Effect |
 |---|---|
+| Input meters | Show the level of every connected source, including muted ones in grey. |
 | Input **Mute** and **Gain** | Adjust one source in the mix. Newly added inputs start muted. |
 | Input **… → Input delay** | Add up to 500 ms to a single channel. |
 | **Output → Mute all** | Silence the full mix. Recalling a scene preserves master mute. |
@@ -44,7 +51,7 @@ Configure defaults in **Settings** (`Ctrl+3`) or tune preview and output scaling
 
 | Pacing mode | Behavior |
 |---|---|
-| **Smooth** *(default)* | Steady frame pacing for video calls and recordings |
+| **Smooth** *(default)* | Steady frame pacing for video calls and recordings. Adds just enough delay to hide uneven arrival |
 | **Minimum latency** | Prioritizes the freshest frame for live demos and screen mirroring |
 
 ---

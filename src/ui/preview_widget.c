@@ -1,5 +1,6 @@
 #include "ui_internal.h"
 #include "slate.h"
+#include "timing_csv.h"
 
 #include <cairo.h>
 #include <glib-unix.h>
@@ -10,6 +11,12 @@
 
 #define UI_ZOOM_MAX 8.0
 #define UI_ZOOM_STEP 1.15
+#define UI_TRACE_FRAMES 8u
+
+typedef struct PreviewTrace {
+    gint64 counter; /* GTK frame that drew it. 0 when unused */
+    TdcPreviewTimingRow row;
+} PreviewTrace;
 
 struct TdcUiPreview {
     TdcUiApp *app;
@@ -64,6 +71,8 @@ struct TdcUiPreview {
     bool have_token;
     bool another_frame;
     bool frame_dirty;
+    PreviewTrace traces[UI_TRACE_FRAMES];
+    unsigned next_trace;
     bool last_hidden;
     bool have_hidden;
 };
@@ -465,6 +474,59 @@ static GdkTexture *dmabuf_texture(TdcUiPreview *preview,
     return texture;
 }
 
+/* The compositor confirms presentation a few refreshes later. */
+static void trace_flush(TdcUiPreview *preview)
+{
+    GdkFrameClock *clock = gtk_widget_get_frame_clock(preview->root);
+
+    if (clock == NULL || preview->app == NULL
+        || preview->app->trace_preview == NULL) {
+        return;
+    }
+    for (unsigned n = 0u; n < UI_TRACE_FRAMES; ++n) {
+        PreviewTrace *t = &preview->traces[(preview->next_trace + n) % UI_TRACE_FRAMES];
+        GdkFrameTimings *timings;
+
+        if (t->counter == 0) {
+            continue;
+        }
+        timings = gdk_frame_clock_get_timings(clock, t->counter);
+        if (timings != NULL && !gdk_frame_timings_get_complete(timings)) {
+            continue;
+        }
+        if (timings != NULL) {
+            t->row.present_start_ms =
+                (double)gdk_frame_timings_get_frame_time(timings) / 1000.0;
+            t->row.present_end_ms =
+                (double)gdk_frame_timings_get_presentation_time(timings) / 1000.0;
+        }
+        t->row.ok = t->row.present_end_ms > 0.0;
+        t->counter = 0;
+        preview->app->trace_preview(preview->app->backend, &t->row);
+    }
+}
+
+static void trace_upload(TdcUiPreview *preview, TdcGeneration session,
+                         uint64_t sequence, gint64 started)
+{
+    GdkFrameClock *clock = gtk_widget_get_frame_clock(preview->root);
+    PreviewTrace *t = &preview->traces[preview->next_trace];
+
+    if (clock == NULL || preview->app->trace_preview == NULL) {
+        return;
+    }
+    preview->next_trace = (preview->next_trace + 1u) % UI_TRACE_FRAMES;
+    *t = (PreviewTrace){
+        .counter = gdk_frame_clock_get_frame_counter(clock),
+        .row = {
+            .session = session,
+            .frame = sequence,
+            .copy_start_ms = (double)started / 1000.0,
+            .copy_end_ms = (double)g_get_monotonic_time() / 1000.0,
+        },
+    };
+}
+
 static void upload_frame(TdcUiPreview *preview, TdcPreviewFrame *frame)
 {
     const TdcPreviewFrameDesc *desc = tdc_preview_frame_desc(frame);
@@ -482,13 +544,15 @@ static void upload_frame(TdcUiPreview *preview, TdcPreviewFrame *frame)
     pres = tdc_controller_presentation(preview->app->controller);
 
     if (!preview_allowed(preview, snap, &pres)
-        || !tdc_preview_token_equal(desc->token,
-                                    tdc_state_preview_token(snap))) {
+        || !tdc_preview_token_same_stream(desc->token,
+                                          tdc_state_preview_token(snap))) {
         tdc_preview_frame_unref(frame);
         return;
     }
 
     size = desc->size;
+    gint64 started = g_get_monotonic_time();
+    TdcGeneration session = desc->token.session_gen;
     uint64_t frame_seq = desc->frame_sequence;
     TdcDiagPreviewPath preview_path = desc->path;
 
@@ -527,6 +591,7 @@ static void upload_frame(TdcUiPreview *preview, TdcPreviewFrame *frame)
     gtk_picture_set_paintable(preview->picture, GDK_PAINTABLE(texture));
     g_clear_object(&preview->texture);
     preview->texture = texture;
+    trace_upload(preview, session, frame_seq, started);
 
     set_placeholder(preview, NULL, NULL, false);
 
@@ -645,8 +710,8 @@ static void preview_pull(TdcUiPreview *preview)
     desc = tdc_preview_frame_desc(frame);
 
     if (desc == NULL
-        || !tdc_preview_token_equal(desc->token,
-                                    tdc_state_preview_token(snap))) {
+        || !tdc_preview_token_same_stream(desc->token,
+                                          tdc_state_preview_token(snap))) {
         tdc_preview_frame_unref(frame);
         return;
     }
@@ -707,6 +772,7 @@ static gboolean on_frame_clock_tick(GtkWidget *widget,
         return G_SOURCE_REMOVE;
     }
 
+    trace_flush(preview);
     if (preview->frame_dirty) {
         preview->frame_dirty = false;
         preview_pull(preview);
@@ -1774,6 +1840,7 @@ void tdc_ui_preview_widget_sync(TdcUiApp *app,
     char *caption;
     char *accessible;
     bool changed;
+    bool replaced;
     bool allowed;
     bool hidden;
     bool enabled;
@@ -1793,6 +1860,9 @@ void tdc_ui_preview_widget_sync(TdcUiApp *app,
 
     changed = !preview->have_token
         || !tdc_preview_token_equal(token, preview->token);
+    /* A zoom or pan step keeps the current picture until the next frame. */
+    replaced = !preview->have_token
+        || !tdc_preview_token_same_stream(token, preview->token);
 
     allowed = preview_allowed(preview, snap, pres);
     hidden = snap->preview.hidden;
@@ -1803,7 +1873,7 @@ void tdc_ui_preview_widget_sync(TdcUiApp *app,
         preview->failed = false;
         preview->dragging = false;
     } else {
-        if (changed) {
+        if (replaced) {
             clear_pending(preview);
             clear_texture(preview);
             preview->failed = false;
@@ -1893,7 +1963,7 @@ void tdc_ui_preview_widget_sync(TdcUiApp *app,
     update_placeholder(preview, snap, pres);
     update_cursor(preview);
 
-    if (allowed && (changed || preview->texture == NULL)) {
+    if (allowed && (replaced || preview->texture == NULL)) {
         preview_pull(preview);
     }
 

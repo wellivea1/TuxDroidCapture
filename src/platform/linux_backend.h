@@ -45,6 +45,10 @@ void             tdc_linux_backend_destroy(TdcLinuxBackend *backend);
 TdcOutputManager *tdc_linux_outputs(TdcLinuxBackend *backend);
 TdcBackend *tdc_linux_backend_as_backend(TdcLinuxBackend *backend);
 
+/* Records one presented preview frame while a timing trace is active. Main thread only. */
+struct TdcPreviewTimingRow;
+void tdc_linux_trace_preview(TdcBackend *backend, const struct TdcPreviewTimingRow *row);
+
 /* Optional read-only controller snapshot binding (main-context only) so
  * standing subscriptions (PipeWire camera/mic, V4L2, Avahi) always stamp
  * the exact active TdcOperationToken without hardcoded revisions. */

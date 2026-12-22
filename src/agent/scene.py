@@ -106,6 +106,28 @@ class Scenes:
             self.saved = {k: patch(EMPTY, v) for k, v in raw.items()}
         self.live = deepcopy(self.saved)
         self.active = next(iter(self.saved))
+        # The last scene in use. Separate, so scenes.json stays a plain name-to-mix map.
+        self.recent = path.with_name("mixer.json") if path else None
+        try:
+            active = json.loads(self.recent.read_text())["active"] if self.recent else None
+            if active in self.saved:
+                self.active = active
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def unsaved(self):
+        return [name for name in self.saved if self.dirty(name)]
+
+    def activate(self, name):
+        if name == self.active:
+            return
+        self.active = name
+        if self.recent:
+            try:
+                self.recent.parent.mkdir(parents=True, exist_ok=True)
+                self.recent.write_text(json.dumps({"active": name}, ensure_ascii=False) + "\n")
+            except OSError:
+                pass  # Recalling a scene must not depend on remembering it.
 
     def dirty(self, name):
         return self.saved[name] != self.live[name]
@@ -235,7 +257,8 @@ class Scenes:
         else:
             raise ValueError("Unknown command.")
         self.persist(saved)
-        self.live, self.active = live, active
+        self.live = live
+        self.activate(active)
         return {"ok": True, "active": active, "modified": self.dirty(active)}
 
 

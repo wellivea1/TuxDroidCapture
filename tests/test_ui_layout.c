@@ -72,6 +72,7 @@ static void populate_state(TdcFakeBackend *fake, TdcController *ctrl)
     ev.observed_at_us = now + 100u;
     ev.data.config_loaded.report.status = TDC_CONFIG_LOADED;
     ev.data.config_loaded.report.write_protected = false;
+    ev.data.config_loaded.report.source_schema_version = TDC_CONFIG_SCHEMA_VERSION;
     tdc_config_defaults(&ev.data.config_loaded.config);
     tdc_fake_backend_emit(fake, &ev);
 
@@ -272,6 +273,181 @@ static GtkMenuButton *find_menu_button_by_label(GtkWidget *root, const char *tex
     return NULL;
 }
 
+static GtkWidget *find_button(GtkWidget *root, const char *text)
+{
+    if (GTK_IS_BUTTON(root)
+        && g_strcmp0(gtk_button_get_label(GTK_BUTTON(root)), text) == 0) {
+        return root;
+    }
+    for (GtkWidget *c = gtk_widget_get_first_child(root); c != NULL;
+         c = gtk_widget_get_next_sibling(c)) {
+        GtkWidget *found = find_button(c, text);
+        if (found != NULL) {
+            return found;
+        }
+    }
+    return NULL;
+}
+
+/* A button in any window except the main one, so the prompt's own. */
+static GtkWidget *find_type(GtkWidget *root, GType type)
+{
+    if (G_TYPE_CHECK_INSTANCE_TYPE(root, type)) {
+        return root;
+    }
+    for (GtkWidget *child = gtk_widget_get_first_child(root); child != NULL;
+         child = gtk_widget_get_next_sibling(child)) {
+        GtkWidget *found = find_type(child, type);
+        if (found != NULL) {
+            return found;
+        }
+    }
+    return NULL;
+}
+
+static GtkWidget *find_prompt_button(TdcUiApp *ui, const char *text)
+{
+    GListModel *windows = gtk_window_get_toplevels();
+    GtkWidget *found = NULL;
+
+    for (guint i = 0; i < g_list_model_get_n_items(windows) && found == NULL; ++i) {
+        GtkWidget *w = g_list_model_get_item(windows, i);
+        if (w != GTK_WIDGET(ui->window) && gtk_widget_get_visible(w)) {
+            found = find_button(w, text);
+        }
+        g_object_unref(w);
+    }
+    return found;
+}
+
+static void click(GtkWidget *button)
+{
+    assert(button != NULL && gtk_widget_is_sensitive(button));
+    g_signal_emit_by_name(button, "clicked");
+    pump_ms(80);
+}
+
+static void set_scheme(TdcUiApp *ui, TdcColorScheme scheme)
+{
+    TdcCommand cmd = { .kind = TDC_CMD_PATCH_SETTING };
+    cmd.data.patch.setting = TDC_SETTING_APPEARANCE;
+    cmd.data.patch.value.color_scheme = scheme;
+    assert(tdc_ui_dispatch(ui, &cmd) == TDC_OK);
+    pump_ms(40);
+}
+
+static void finish_save(TdcFakeBackend *fake, TdcController *ctrl, TdcError error)
+{
+    const TdcFakeSubmittedRequest *req = tdc_fake_backend_last_request(fake);
+    TdcEvent ev = { 0 };
+
+    assert(req->kind == TDC_REQ_SAVE_CONFIG);
+    ev.kind = TDC_EVENT_CONFIG_SAVED;
+    ev.origin = TDC_ORIGIN_CONFIG_STORE;
+    ev.token = req->token;
+    ev.sequence = 1u;
+    ev.error = error;
+    ev.observed_at_us = (uint64_t)g_get_monotonic_time();
+    ev.data.config_saved.saved_rev =
+        tdc_controller_snapshot(ctrl)->operations[TDC_OP_CONFIG_SAVE].token.deps.config_rev;
+    tdc_fake_backend_emit(fake, &ev);
+}
+
+static int g_mixer_saves;
+static TdcUiApp *g_mixer_ui;
+
+static bool fake_save_mixer(void)
+{
+    ++g_mixer_saves;
+    g_mixer_ui->mixer_unsaved = false;
+    return true;
+}
+
+/* Capture shows Save only while something is unsaved, and closing the window
+ * never drops a change without asking. */
+static void check_saving(TdcUiApp *ui, TdcFakeBackend *fake, TdcController *ctrl)
+{
+    const TdcStateSnapshot *snap = tdc_controller_snapshot(ctrl);
+    GtkWidget *save = find_button(ui->capture_page, "Save settings");
+
+    assert(save != NULL);
+    tdc_ui_show_page(ui, TDC_UI_PAGE_CAPTURE);
+    pump_ms(60);
+    assert(snap->config_state.dirty && gtk_widget_get_mapped(save));
+    graphene_rect_t bounds;
+    assert(gtk_widget_compute_bounds(save, GTK_WIDGET(ui->window), &bounds));
+    assert(bounds.origin.x + bounds.size.width <= (float)gtk_widget_get_width(GTK_WIDGET(ui->window)));
+    assert(bounds.origin.y + bounds.size.height <= (float)gtk_widget_get_height(GTK_WIDGET(ui->window)));
+
+    click(save);
+    assert(snap->config_state.save_in_progress && !gtk_widget_is_sensitive(save));
+    finish_save(fake, ctrl, TDC_OK);
+    tdc_ui_app_notify_state_changed(ui);
+    pump_ms(60);
+    assert(!snap->config_state.dirty && !gtk_widget_get_mapped(save));
+
+    /* Cancel keeps the window and the edit. */
+    set_scheme(ui, TDC_COLOR_DARK);
+    assert(gtk_widget_get_mapped(save));
+    gtk_window_close(GTK_WINDOW(ui->window));
+    pump_ms(120);
+    click(find_prompt_button(ui, "Cancel"));
+    assert(!ui->closing && snap->config_state.dirty);
+
+    /* So does closing the prompt itself, and it can be opened again. */
+    gtk_window_close(GTK_WINDOW(ui->window));
+    pump_ms(120);
+    GtkWidget *prompt = GTK_WIDGET(gtk_widget_get_root(find_prompt_button(ui, "Save")));
+    assert(gtk_widget_has_css_class(prompt, "td-theme-dark"));
+    assert(gtk_window_get_modal(GTK_WINDOW(prompt)));
+    assert(gtk_window_get_focus(GTK_WINDOW(prompt)) == find_prompt_button(ui, "Save"));
+    gtk_window_close(GTK_WINDOW(prompt));
+    pump_ms(80);
+    assert(find_prompt_button(ui, "Save") == NULL);
+    assert(!ui->closing && snap->config_state.dirty);
+
+    /* A failed save keeps the window open. */
+    gtk_window_close(GTK_WINDOW(ui->window));
+    pump_ms(120);
+    click(find_prompt_button(ui, "Save"));
+    finish_save(fake, ctrl, TDC_ERR_IO);
+    tdc_ui_app_notify_state_changed(ui);
+    pump_ms(80);
+    assert(!ui->closing && snap->config_state.dirty);
+
+    /* Mixer edits alone are covered too, without a needless settings save. */
+    click(save);
+    finish_save(fake, ctrl, TDC_OK);
+    tdc_ui_app_notify_state_changed(ui);
+    pump_ms(60);
+    assert(!snap->config_state.dirty);
+    g_mixer_ui = ui;
+    ui->save_mixer = fake_save_mixer;
+    ui->mixer_unsaved = true;
+    gtk_window_close(GTK_WINDOW(ui->window));
+    pump_ms(120);
+    assert(!ui->closing);
+    click(find_prompt_button(ui, "Cancel"));
+    ui->mixer_unsaved = false;
+}
+
+/* Last, because it really closes the window. */
+static void check_save_and_close(TdcUiApp *ui, TdcFakeBackend *fake,
+                                 TdcController *ctrl)
+{
+    set_scheme(ui, TDC_COLOR_LIGHT);
+    ui->mixer_unsaved = true;
+    gtk_window_close(GTK_WINDOW(ui->window));
+    pump_ms(120);
+    assert(!ui->closing);
+    click(find_prompt_button(ui, "Save"));
+    assert(g_mixer_saves == 1 && !ui->closing);
+    finish_save(fake, ctrl, TDC_OK);
+    tdc_ui_app_notify_state_changed(ui);
+    pump_ms(120);
+    assert(ui->closing);
+}
+
 static void free_test_preview_pixels(TdcPreviewFrame *frame, void *user_data)
 {
     (void)frame;
@@ -413,6 +589,8 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     pump_ms(60);
     assert(gtk_widget_has_css_class(GTK_WIDGET(ui->window), "td-theme-light"));
 
+    check_saving(ui, &fake, ctrl);
+
     /* Live preview presentation regression: mailbox frame clears black_placeholder & presents. */
     tdc_ui_show_page(ui, TDC_UI_PAGE_CAPTURE);
     pump_ms(80);
@@ -514,11 +692,22 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
         assert(!lsnap->preview.black_placeholder);
         assert(!tdc_controller_presentation(ctrl).preview_black);
 
+        /* Zooming keeps the picture until the next frame instead of blanking it. */
+        GtkWidget *picture = find_type(ui->preview_widget, GTK_TYPE_PICTURE);
+        assert(picture != NULL && gtk_picture_get_paintable(GTK_PICTURE(picture)) != NULL);
+        TdcCommand zoom_cmd = { .kind = TDC_CMD_PATCH_SETTING };
+        zoom_cmd.data.patch.setting = TDC_SETTING_DIGITAL_ZOOM;
+        zoom_cmd.data.patch.value.digital_zoom = 2.0;
+        assert(tdc_ui_dispatch(ui, &zoom_cmd) == TDC_OK);
+        pump_ms(60);
+        assert(gtk_picture_get_paintable(GTK_PICTURE(picture)) != NULL);
+
         TdcCommand stop_cmd = { .kind = TDC_CMD_STOP_CAPTURE, .issued_at_us = (uint64_t)g_get_monotonic_time() };
         assert(tdc_ui_dispatch(ui, &stop_cmd) == TDC_OK);
         pump_ms(40);
     }
 
+    check_save_and_close(ui, &fake, ctrl);
     tdc_ui_app_destroy(ui);
     tdc_controller_destroy(ctrl);
     tdc_fake_backend_destroy(&fake);

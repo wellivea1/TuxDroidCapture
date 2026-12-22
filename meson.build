@@ -3,6 +3,7 @@ project('tuxdroid-capture', 'c',
   license: 'GPL-3.0-or-later',
   default_options: [
     'c_std=c17',
+    'buildtype=debugoptimized',
     'warning_level=3',
     'werror=true',
   ],
@@ -227,7 +228,7 @@ if gtk4_dep.found() and have_ffmpeg and pipewire_dep.found() and avahi_dep.found
     'src/ui/settings_page.c',
     'src/ui/diagnostics_page.c',
     'src/ui/receiver_dialog.c',
-    include_directories: [inc, include_directories('src/ui'), include_directories('src/render')],
+    include_directories: [inc, include_directories('src/ui', 'src/render', 'src/media')],
     dependencies: [gtk4_dep, glib_dep, gio_dep, cairo_dep, m_dep],
     link_with: [tdc_core_lib, tdc_output_lib, tdc_render_lib, tdc_platform_lib],
   )

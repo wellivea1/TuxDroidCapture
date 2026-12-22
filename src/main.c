@@ -20,6 +20,7 @@ typedef struct TdcAppBootstrap {
     TdcLinuxBackend *backend;
     TdcController   *controller;
     TdcUiApp        *ui;
+    bool             startup_pending;
     char             css_path[TDC_PATH_MAX];
 } TdcAppBootstrap;
 
@@ -74,9 +75,32 @@ static void resolve_css_path(char out_path[TDC_PATH_MAX])
     }
 }
 
+/* Non-intrusive startup inventory: check ADB, refresh USB & wireless discovery.
+ * Never initiates capture automatically (INV-01). Runs once the saved
+ * configuration has been applied, so that a saved ADB override and the last
+ * selected device are already known when the first inventory arrives. */
+static void finish_startup(TdcAppBootstrap *boot)
+{
+    static const TdcCommandKind kinds[] = {
+        TDC_CMD_CHECK_ADB, TDC_CMD_REFRESH_DEVICES, TDC_CMD_REFRESH_DISCOVERY
+    };
+
+    boot->startup_pending = false;
+    for (size_t i = 0u; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        TdcCommand cmd = { .kind = kinds[i], .issued_at_us = monotonic_us() };
+        (void)tdc_ui_dispatch(boot->ui, &cmd);
+    }
+}
+
 static void on_backend_state_event(void *user_data)
 {
     TdcAppBootstrap *boot = (TdcAppBootstrap *)user_data;
+    if (boot != NULL && boot->ui != NULL && boot->startup_pending) {
+        const TdcStateSnapshot *snap = tdc_controller_snapshot(boot->controller);
+        if (snap != NULL && !snap->operations[TDC_OP_CONFIG_LOAD].active) {
+            finish_startup(boot);
+        }
+    }
     if (boot != NULL && boot->ui != NULL) {
         tdc_ui_app_notify_state_changed(boot->ui);
     }
@@ -138,17 +162,12 @@ static void on_gtk_activate(GtkApplication *gtk_app, gpointer user_data)
         return;
     }
 
+    boot->ui->trace_preview = tdc_linux_trace_preview;
     tdc_agent_start(boot->ui,boot->backend);
-    /* Non-intrusive startup inventory: load config, check ADB, refresh USB & wireless discovery.
-     * Never initiates capture automatically (INV-01). */
-    TdcCommand startup_cmds[4] = {
-        { .kind = TDC_CMD_RELOAD_CONFIG,     .issued_at_us = monotonic_us() },
-        { .kind = TDC_CMD_CHECK_ADB,         .issued_at_us = monotonic_us() },
-        { .kind = TDC_CMD_REFRESH_DEVICES,   .issued_at_us = monotonic_us() },
-        { .kind = TDC_CMD_REFRESH_DISCOVERY, .issued_at_us = monotonic_us() },
-    };
-    for (size_t i = 0u; i < 4u; ++i) {
-        (void)tdc_ui_dispatch(boot->ui, &startup_cmds[i]);
+    TdcCommand load = { .kind = TDC_CMD_RELOAD_CONFIG, .issued_at_us = monotonic_us() };
+    boot->startup_pending = true;
+    if (tdc_ui_dispatch(boot->ui, &load) != TDC_OK) {
+        finish_startup(boot);
     }
 }
 

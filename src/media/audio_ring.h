@@ -40,6 +40,9 @@ typedef struct TdcAudioRing {
     /* Pre-mute peak meter updated by producer (0.0f..1.0f linear + presence). */
     _Atomic uint32_t    peak_bits; /* IEEE-754 float bits */
     _Atomic bool        has_pcm;
+
+    /* Loudest interleaved stereo sample since the mixer page last looked. */
+    _Atomic uint32_t    meter[2];
 } TdcAudioRing;
 
 void tdc_audio_ring_init(TdcAudioRing *r);
@@ -49,11 +52,22 @@ void tdc_audio_ring_set_gate(TdcAudioRing *r, bool session_live, bool audio_enab
 void tdc_audio_ring_set_muted(TdcAudioRing *r, bool muted);
 
 /* Producer (audio ingest thread): updates pre-mute peak and pushes samples.
- * Returns number of samples written (drops oldest/overflow if full). */
+ * Returns number of samples written. When the ring is full, the start of the
+ * incoming block is dropped, because only the consumer may discard queued audio. */
 uint32_t tdc_audio_ring_push(TdcAudioRing *r,
                              const int16_t *pcm,
                              uint32_t sample_count,
                              uint64_t now_ns);
+
+/* Producer: meters arriving audio without queueing it, for a source that is
+ * connected but gated. tdc_audio_ring_push() does this itself.
+ * Returns the loudest magnitude in the block (0..32768). */
+uint32_t tdc_audio_ring_meter(TdcAudioRing *r,
+                              const int16_t *pcm,
+                              uint32_t sample_count);
+
+/* Reads and resets the left and right meters. Independent of any consumer. */
+void tdc_audio_ring_take_meter(TdcAudioRing *r, uint32_t out_levels[2]);
 
 /* Consumer (PipeWire RT thread): strictly lock-free/alloc-free.
  * Evaluates (session_live && audio_enabled && !muted && fresh) at the final

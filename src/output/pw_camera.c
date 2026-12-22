@@ -339,9 +339,9 @@ static void on_camera_process(void *userdata)
     if (content_state == (uint32_t)TDC_VIDEO_CONTENT_LIVE_FRAME) {
         uint32_t idx = atomic_load_explicit(&cam->published_slot, memory_order_acquire);
         if (idx < TDC_PW_VIDEO_SLOTS) {
-            atomic_store_explicit(&cam->rt_reading_slot, idx, memory_order_release);
+            atomic_store(&cam->rt_reading_slot, idx);
             /* Re-read published_slot after claiming rt_reading_slot to close ABA window. */
-            uint32_t confirm_idx = atomic_load_explicit(&cam->published_slot, memory_order_acquire);
+            uint32_t confirm_idx = atomic_load(&cam->published_slot);
             if (confirm_idx == idx) {
                 const TdcPwVideoSlot *slot = &cam->slots[idx];
                 if (slot->pixels != NULL

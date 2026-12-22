@@ -17,6 +17,64 @@
 #include <string.h>
 #include <unistd.h>
 
+/* Returns the longest interval between publications, in ms, over the last 20 s.
+ * slow_every: every n-th frame takes 12 ms longer. stall_at: one 60 ms stall. */
+static double simulate_pacing(TdcAvClock *clk, unsigned frames, unsigned slow_every,
+                              unsigned stall_at, unsigned *late, uint64_t *latency_us)
+{
+    static uint64_t frame;
+    const double dt = 16815.8;
+    uint64_t previous = 0u;
+    double longest = 0.0;
+    *late = 0u;
+    for (unsigned i = 0u; i < frames; ++i, ++frame) {
+        int64_t pts = 1000000 + (int64_t)((double)frame * dt);
+        uint64_t arrival = 5000000000ULL + (uint64_t)((double)frame * dt) + (frame * 7919u) % 900u;
+        if (stall_at != 0u && i == stall_at) {
+            arrival += 60000u;
+        }
+        uint64_t decoded = arrival + 3000u
+            + ((slow_every != 0u && i % slow_every == 0u) ? 12000u : 0u);
+        bool ignored = false;
+        (void)tdc_av_clock_schedule_video(clk, pts, arrival, &ignored);
+        uint64_t published = tdc_av_clock_frame_ready(clk, pts, decoded, 6000u);
+        if (i + 1200u >= frames && previous != 0u) {
+            *late += published <= decoded + 6000u;
+            longest = fmax(longest, (double)(published - previous) / 1000.0);
+        }
+        previous = published;
+        *latency_us = published - arrival;
+    }
+    return longest;
+}
+
+static void test_smooth_pacing_covers_processing(void)
+{
+    TdcAvClock clk;
+    unsigned late;
+    uint64_t latency;
+    tdc_av_clock_init(&clk, TDC_PACING_SMOOTH);
+
+    /* Decode and render time count. 9 ms of it used to miss an 8 ms cushion. */
+    assert(simulate_pacing(&clk, 2400u, 0u, 0u, &late, &latency) < 17.5);
+    assert(late == 0u && latency < 14000u);
+
+    /* One frame a second needs 12 ms longer: covered, at a bounded cost. */
+    assert(simulate_pacing(&clk, 2400u, 60u, 0u, &late, &latency) < 17.5);
+    assert(late == 0u && latency < 26000u);
+
+    /* A lone stall is caught up with. It does not delay everything after it. */
+    (void)simulate_pacing(&clk, 3000u, 0u, 0u, &late, &latency);
+    assert(latency < 14000u);
+    (void)simulate_pacing(&clk, 60u, 0u, 30u, &late, &latency);
+    assert(latency < 16000u);
+
+    /* Minimum latency never waits. */
+    tdc_av_clock_init(&clk, TDC_PACING_MINIMUM);
+    (void)simulate_pacing(&clk, 100u, 0u, 0u, &late, &latency);
+    assert(latency == 9000u);
+}
+
 static void test_av_clock_and_timerfd(void)
 {
     TdcAvClock clk;
@@ -236,6 +294,7 @@ static void test_timing_csv_output(void)
 
 int main(void)
 {
+    test_smooth_pacing_covers_processing();
     test_av_clock_and_timerfd();
     test_audio_pipe_equal_rate_swr_compensation();
     test_h264_decode_and_keyframe_gate();

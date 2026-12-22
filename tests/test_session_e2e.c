@@ -35,7 +35,10 @@ static void on_session_ev(const TdcEvent *ev, void *user_data)
     if (ev == NULL || se == NULL) return;
     switch (ev->kind) {
     case TDC_EVENT_SESSION_STARTED:   atomic_fetch_add(&se->started, 1u); break;
-    case TDC_EVENT_VIDEO_FRAME_READY: atomic_fetch_add(&se->video_frames, 1u); break;
+    /* Reports are sparse. The sequence still counts every published frame. */
+    case TDC_EVENT_VIDEO_FRAME_READY:
+        atomic_store(&se->video_frames, (uint32_t)ev->data.video_frame.frame_sequence);
+        break;
     case TDC_EVENT_PCM_RECEIVED:      atomic_fetch_add(&se->pcm_packets, 1u); break;
     case TDC_EVENT_SESSION_HEARTBEAT: atomic_fetch_add(&se->heartbeats, 1u); break;
     case TDC_EVENT_SESSION_STOPPED:   atomic_fetch_add(&se->stopped, 1u); break;

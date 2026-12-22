@@ -1102,7 +1102,6 @@ static void settings_discard_clicked(GtkButton *button, gpointer user_data)
 static void settings_save_clicked(GtkButton *button, gpointer user_data)
 {
     SettingsPage *page = user_data;
-    TdcCommand cmd = { .kind = TDC_CMD_SAVE_CONFIG };
 
     (void)button;
 
@@ -1111,7 +1110,7 @@ static void settings_save_clicked(GtkButton *button, gpointer user_data)
         return;
     }
 
-    (void)settings_dispatch(page, &cmd);
+    tdc_ui_save_settings(page->app);
 }
 
 static void settings_build_dependencies(SettingsPage *page,
@@ -1400,11 +1399,11 @@ void tdc_ui_settings_page_sync(TdcUiApp *app,
 {
     SettingsPage *page;
     const TdcConfig *config;
-    const TdcConfigState *config_state;
     GtkEditable *device;
     bool device_changed;
     const char *runtime;
     char *runtime_text;
+    TdcStatusTone save_tone;
 
     g_return_if_fail(app != NULL);
     g_return_if_fail(snap != NULL);
@@ -1425,7 +1424,6 @@ void tdc_ui_settings_page_sync(TdcUiApp *app,
     page->write_protected = pres->config_write_protected;
     page->saving = snap->config_state.save_in_progress;
     config = &snap->config;
-    config_state = &snap->config_state;
 
     gtk_widget_set_visible(page->protection, page->write_protected);
 
@@ -1520,22 +1518,9 @@ void tdc_ui_settings_page_sync(TdcUiApp *app,
 
     settings_sync_dependencies(page, snap, pres);
 
-    if (page->write_protected) {
-        settings_set_label(page->save_status,
-                           "Configuration is write-protected.");
-        tdc_ui_set_tone(GTK_WIDGET(page->save_status), TDC_TONE_WARNING);
-    } else if (config_state->save_in_progress) {
-        settings_set_label(page->save_status, "Saving settings…");
-        tdc_ui_set_tone(GTK_WIDGET(page->save_status), TDC_TONE_INFO);
-    } else if (config_state->save_error != TDC_OK) {
-        settings_set_label(page->save_status,
-                           tdc_ui_error_label(config_state->save_error));
-        tdc_ui_set_tone(GTK_WIDGET(page->save_status), TDC_TONE_ERROR);
-    } else {
-        settings_set_label(page->save_status,
-                           config_state->dirty ? "Unsaved changes" : "");
-        tdc_ui_set_tone(GTK_WIDGET(page->save_status), TDC_TONE_NEUTRAL);
-    }
+    settings_set_label(page->save_status,
+                       tdc_ui_save_status(snap, pres, &save_tone));
+    tdc_ui_set_tone(GTK_WIDGET(page->save_status), save_tone);
 
     settings_update_buttons(page);
     page->updating = false;

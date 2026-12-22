@@ -1,7 +1,12 @@
 #define _GNU_SOURCE
 #include "pw_internal.h"
+#include "platform_internal.h"
 #include <math.h>
 #include <string.h>
+
+#define CONSUMER_IDLE_NS 200000000ull
+/* Queued external audio beyond this is trimmed back to a short headroom. */
+#define EXTERNAL_BACKLOG (48000 * 2 / 10)
 
 /* Single writer on the main context. RT never waits for a partial update. */
 void tdc_mix_init(TdcMixer *m)
@@ -44,10 +49,11 @@ void tdc_mix_config(TdcOutputManager *mgr, const int *s)
     atomic_fetch_add(&m->seq, 1);
 }
 
-void tdc_mix_levels(TdcOutputManager *mgr, unsigned *peaks)
+void tdc_input_levels(TdcOutputManager *mgr, unsigned *levels)
 {
-    for (unsigned i = 0; i < 8; i++)
-        peaks[i] = atomic_exchange(&mgr->mic.mix.peaks[i], 0);
+    for (unsigned i = 0; i < 3; i++)
+        tdc_audio_ring_take_meter(i ? &mgr->mic.mix.external[i - 1] : &mgr->mic.ring,
+                                  levels + 2 * i);
 }
 
 static int16_t clamp_sample(float sample)
@@ -55,12 +61,11 @@ static int16_t clamp_sample(float sample)
     return sample >= 32767 ? 32767 : sample <= -32768 ? -32768 : (int16_t)sample;
 }
 
-bool tdc_mix_process(TdcOutputManager *mgr, int16_t *dst, unsigned count, uint64_t now)
+/* unheard: mix for the meters only, while no consumer runs. */
+static bool mix(TdcOutputManager *mgr, int16_t *dst, unsigned count, uint64_t now, bool unheard)
 {
     TdcPwMic *mic = &mgr->mic;
     TdcMixer *m = &mic->mix;
-    if (!m->enabled)
-        return tdc_audio_ring_pull_rt(&mic->ring, dst, count, now);
     unsigned seq = m->seq, fence = m->fence, tap = m->tap;
     uint64_t ctl[4];
     for (unsigned i = 0; i < 4; i++)
@@ -69,7 +74,7 @@ bool tdc_mix_process(TdcOutputManager *mgr, int16_t *dst, unsigned count, uint64
     if (count > TDC_BLOCK || (seq & 1) || seq != m->seq)
         return false;
 
-    if (atomic_exchange(&m->restart, false) || m->last_fence != fence) {
+    if ((!unheard && atomic_exchange(&m->restart, false)) || m->last_fence != fence) {
         /* Discard queues left behind by a disconnected consumer or fast mute cycle. */
         for (int i = 0; i < 3; i++) {
             TdcAudioRing *r = i ? &m->external[i - 1] : &mic->ring;
@@ -95,11 +100,18 @@ bool tdc_mix_process(TdcOutputManager *mgr, int16_t *dst, unsigned count, uint64
         /* After negotiation the Android packets arrive on their own cadence.
            Leave 5 ms headroom before the first read, instead of starting
            with a partial quantum. Never hold stale data during a mute. */
-        if (m->priming[i] && allowed && (uint32_t)ctl[i] && r->audio_enabled &&
+        if (!unheard && m->priming[i] && allowed && (uint32_t)ctl[i] && r->audio_enabled &&
             tdc_audio_ring_level(r) < count + (i ? 0 : 480))
             continue;
         m->priming[i] = false;
-        bool got = tdc_audio_ring_pull_rt(r, m->scratch, count, now);
+        unsigned level = tdc_audio_ring_level(r), take = count;
+        if (unheard && level < count)
+            take = level & ~1u; /* Meter what has arrived. This is not an underrun. */
+        else if (i && !unheard && level > count + EXTERNAL_BACKLOG)
+            /* Two device clocks drift apart. Do not let that become latency. */
+            atomic_fetch_add(&r->read_idx, (level - count - 480) & ~1u);
+        memset(m->scratch + take, 0, (count - take) * sizeof(*m->scratch));
+        bool got = take && tdc_audio_ring_pull_rt(r, m->scratch, take, now);
         unsigned delay = ctl[i] >> 32;
         float target = (uint32_t)ctl[i] / 65536.f;
         uint64_t last = r->last_write_ns;
@@ -107,6 +119,8 @@ bool tdc_mix_process(TdcOutputManager *mgr, int16_t *dst, unsigned count, uint64
             (now > last && now - last > r->stale_timeout_ns)) {
             m->valid[i] = 0;
             m->gains[i] = 0;
+            /* A muted external input queues nothing. Refill before the first read. */
+            m->priming[i] = i && !target;
             continue;
         }
         if (delay != m->last_delay[i])
@@ -134,7 +148,7 @@ bool tdc_mix_process(TdcOutputManager *mgr, int16_t *dst, unsigned count, uint64
             if (a > peak[k])
                 peak[k] = a;
         }
-        if (tap == i + 1 && tap == m->tap && fence == m->fence && seq == m->seq)
+        if (!unheard && tap == i + 1 && tap == m->tap && fence == m->fence && seq == m->seq)
             tdc_audio_ring_push(&m->isolated, m->scratch, count, now);
         m->pos[i] = pos;
         m->valid[i] = valid;
@@ -165,7 +179,51 @@ bool tdc_mix_process(TdcOutputManager *mgr, int16_t *dst, unsigned count, uint64
     for (unsigned i = 0; i < 8; i++)
         if (peak[i] > m->peaks[i])
             m->peaks[i] = peak[i];
-    if (live)
+    if (live && !unheard)
         m->last_live_ns = now;
     return live;
+}
+
+bool tdc_mix_process(TdcOutputManager *mgr, int16_t *dst, unsigned count, uint64_t now)
+{
+    TdcMixer *m = &mgr->mic.mix;
+    if (!m->enabled)
+        return tdc_audio_ring_pull_rt(&mgr->mic.ring, dst, count, now);
+    m->last_run_ns = now;
+    if (atomic_exchange(&m->busy, true)) {
+        /* The first quantum of a new consumer met a meter update. */
+        memset(dst, 0, count * sizeof(*dst));
+        return false;
+    }
+    bool live = mix(mgr, dst, count, now, false);
+    m->busy = false;
+    return live;
+}
+
+static void mix_unheard(TdcOutputManager *mgr)
+{
+    TdcMixer *m = &mgr->mic.mix;
+    uint64_t now = tdc_clock_monotonic_ns(), last = m->last_run_ns;
+    if (!m->enabled || (last && now < last + CONSUMER_IDLE_NS) || atomic_exchange(&m->busy, true))
+        return;
+    unsigned queued = tdc_audio_ring_level(&mgr->mic.ring);
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned level = tdc_audio_ring_level(&m->external[i]);
+        queued = level > queued ? level : queued;
+    }
+    for (queued &= ~1u; queued;) {
+        unsigned count = queued < TDC_BLOCK ? queued : TDC_BLOCK;
+        mix(mgr, m->unheard, count, now, true);
+        queued -= count;
+    }
+    /* A consumer that appears now starts from fresh audio. */
+    m->restart = true;
+    m->busy = false;
+}
+
+void tdc_mix_levels(TdcOutputManager *mgr, unsigned *peaks)
+{
+    mix_unheard(mgr);
+    for (unsigned i = 0; i < 8; i++)
+        peaks[i] = atomic_exchange(&mgr->mic.mix.peaks[i], 0);
 }

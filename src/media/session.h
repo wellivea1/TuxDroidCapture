@@ -25,6 +25,7 @@
  */
 
 typedef struct TdcMediaSession TdcMediaSession;
+struct TdcTimingCsv;
 
 typedef void (*TdcSessionEventFn)(const TdcEvent *event, void *user_data);
 
@@ -58,6 +59,9 @@ TdcMediaSession *tdc_media_session_start_fd(const TdcLaunchPlan *plan,
 TdcMediaSession *tdc_media_session_start_process(const TdcLaunchPlan *plan,
                                                  const TdcComposition *initial_comp,
                                                  const TdcMediaSessionDeps *deps);
+
+/* Opt-in numeric trace of every frame. Borrowed. Pass NULL before closing it. */
+void tdc_media_session_set_timing(TdcMediaSession *session, struct TdcTimingCsv *timing);
 
 /* Live zero-restart composition update (picked up on next rendered frame). */
 void tdc_media_session_set_composition(TdcMediaSession *session,

@@ -258,6 +258,39 @@ TdcError tdc_adb_list_devices(const char *adb_exe,
     return perr;
 }
 
+TdcError tdc_adb_read_identity(const char *adb_exe,
+                               const char *serial,
+                               int timeout_ms,
+                               const volatile int *cancel_flag,
+                               TdcDeviceId *out_identity)
+{
+    if (serial == NULL || serial[0] == '\0' || out_identity == NULL) {
+        return TDC_ERR_INVALID_ARGUMENT;
+    }
+    const char *argv[] = {tdc_adb_resolve_exe(adb_exe), "-s", serial,
+                          "shell", "getprop", "ro.serialno", NULL};
+    char out[512];
+    char err[512];
+    TdcProcessCaptureResult res;
+
+    if (!tdc_process_run_capture(argv, NULL, 0u,
+                                 (timeout_ms > 0) ? timeout_ms : 2000,
+                                 cancel_flag,
+                                 out, sizeof(out), err, sizeof(err), &res)) {
+        return TDC_ERR_ADB_MISSING;
+    }
+    if (res.canceled) {
+        return TDC_ERR_CANCELED;
+    }
+    if (res.timed_out) {
+        return TDC_ERR_TIMEOUT;
+    }
+    if (res.exit_code != 0) {
+        return TDC_ERR_ADB_UNAVAILABLE;
+    }
+    return tdc_adb_parse_hardware_serial(out, res.stdout_len, out_identity);
+}
+
 TdcError tdc_adb_list_mdns(const char *adb_exe,
                            uint64_t now_us,
                            uint64_t ttl_us,

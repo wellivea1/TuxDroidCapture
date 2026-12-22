@@ -32,6 +32,12 @@ ninja -C build/meson
 ./build/meson/tuxdroid-capture
 ```
 
+New build folders are optimized (`debugoptimized`). Older ones keep their previous setting, which was unoptimized. Switch such a folder once, then compile again:
+
+```sh
+meson configure build/meson -Dbuildtype=debugoptimized
+```
+
 ### Meson build options
 
 Key feature toggles defined in [`meson_options.txt`](../meson_options.txt):

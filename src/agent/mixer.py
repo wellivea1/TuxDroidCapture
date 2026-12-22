@@ -12,13 +12,25 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 from monitor import Monitor
 from scene import MAX_SYNC_MS, Scenes, check, timing
 
+STATUS = {
+    "missing": " · Not connected",
+    "several": " · Several found",
+    "off": " · Turned off",
+    "connecting": " · Connecting",
+    "lost": " · Disconnected",
+}
+
 monitor = None
 engine = None
 timer = None
 
 
+def save():
+    """Replaced once the page exists. Called by the window's save prompt."""
+
+
 def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
-    global engine, monitor, timer
+    global engine, monitor, timer, save
     window, root, band = [
         gi._gi.pygobject_new_full(p, False) for p in (window_ptr, page_ptr, band_ptr)
     ]
@@ -35,7 +47,7 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
     .td-root button.mute-on { color:var(--td-warning);border-color:var(--td-warning);background:var(--td-surface-alt); }
     .td-root button.more { min-width:24px; padding:0px 2px; }
     .td-root .td-section button.gain { font-feature-settings:"tnum";min-width:64px;padding:0 5px; }
-    .td-root .td-section scale slider { min-width:12px; min-height:16px; margin:-6px; }
+    .td-root .td-section scale slider { min-width:12px; min-height:16px; margin:-6px 0; }
     .td-root.td-compact-layout .td-section .sync-mode > button { padding:0 6px; }
     .td-root .td-section .glyph { color:var(--td-text); }
     .td-root .td-section .meter-number { font-size:0.94rem; min-width:76px; }
@@ -253,7 +265,7 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
             self.initial = initial
             self.value = value
             self.master = icon == "output"
-            self.levels = [-60, -60]
+            self.levels = None
             self.root = box(V, gap)
             row = box(H, 8)
             identity = box(V, 2)
@@ -315,6 +327,7 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
                 b.add_css_class("mute-on")
             else:
                 b.remove_css_class("mute-on")
+            self.meter.queue_draw()
             b.set_label(
                 ("Unmute all" if self.master else "Unmute")
                 if b.get_active()
@@ -328,8 +341,9 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
             self.number.set_text((f"{g:+.1f}" if g else "0.0").replace("-", "−") + " dB")
 
         def paint(self, area, cr, width, height):
-            for i, db in enumerate(self.levels):
+            for i, db in enumerate(self.levels or (-60, -60)):
                 y = i * 14 + 3
+                muted = not self.master and self.mute.get_active()
                 set_rgb(cr, "DCE1E6", "343A40")
                 cr.rectangle(0, y, width, 8)
                 cr.fill()
@@ -339,7 +353,10 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
                 def x(d):
                     return round(width * max(0, min(1, (d + 60) / 60)) ** 1.55)
 
-                if db >= 0:
+                if muted:
+                    # The input is alive, but none of it reaches the mix.
+                    set_rgb(cr, "5F656D", "9EA6B0")
+                elif db >= 0:
                     set_rgb(cr, "B3261E", "FF7D7D")
                 elif db > -5:
                     set_rgb(cr, "8A5700", "F4BD59")
@@ -351,7 +368,9 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
                 cr.fill()
 
         def update(self, values):
-            self.levels = values if running and not self.mute.get_active() else [-60] * 2
+            if values == self.levels:
+                return
+            self.levels = values
             self.meter.queue_draw()
             peak = max(self.levels)
             self.readout.set_text(
@@ -538,6 +557,7 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
         picker.set_tooltip_text(
             scenes.active + (" · Unsaved changes" if dirty else " · Alt+1 through Alt+9")
         )
+        native.unsaved(bool(scenes.unsaved()))
         save_scene.set_sensitive(dirty)
         revert_btn.set_sensitive(dirty)
         delete_btn.set_sensitive(len(scenes.saved) > 1)
@@ -627,6 +647,7 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
                 target = "video" if result["av_sync_ms"] < 0 else "audio"
                 ms = abs(result["av_sync_ms"])
             actor = "Agent set" if remote else "Set"
+            native.unsaved(bool(scenes.unsaved()))
             notify(f"{actor} {target} delay to {ms} ms in “{result['name']}”.")
             return result
         chooser.popdown()
@@ -656,6 +677,16 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
             execute(dict(op=op, name=name, **kw))
         except (ValueError, OSError) as exc:
             notify(str(exc), True)
+
+    def save_all():
+        try:
+            for name in scenes.unsaved():
+                scenes.request("save", name)
+        except (ValueError, OSError) as exc:
+            notify(str(exc), True)
+        changed()
+
+    save = save_all
 
     def edit(op):
         nonlocal editing
@@ -703,11 +734,11 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
             old = scenes.active
             # The user explicitly confirms the destination before deleting the current scene.
             dest = next(n for n in scenes.saved if n != old)
-            scenes.active = dest
+            scenes.activate(dest)
             try:
                 execute({"op": "delete", "name": old})
             except (ValueError, OSError) as exc:
-                scenes.active = old
+                scenes.activate(old)
                 notify(str(exc), True)
         elif editing == "create":
             perform("create", name, empty=not copy_mix.get_active(), recall=True)
@@ -746,6 +777,8 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
     monitor = Monitor(engine, access, band, execute, scenes, notify)
     engine.disconnect = monitor.revoke
 
+    strips = {**inputs, "mix": master}
+
     def refresh():
         nonlocal updating, running
         s = native.snapshot()
@@ -757,21 +790,29 @@ def start(window_ptr, page_ptr, band_ptr, outputs_ptr):
         master.mute.set_sensitive(running)
         engine.poll(s)
         monitor.poll(s)
-        warning = engine.scan_error if running else ""
-        if running and engine.blocked:
+        warning = engine.scan_error
+        if engine.status.get("roland") == "off":
+            warning = (
+                "The system's sound settings have the piano turned off. "
+                "Choose Refresh routes to turn it on."
+            )
+        if engine.blocked:
             warning = "An input disconnected. Use Refresh routes to reconnect it."
         if running and "different route" in engine.routes.values():
             warning = "Discord uses a different input. Check its camera and microphone."
         routing.set_visible(bool(warning))
         routing.set_text(warning)
-        for i, (key, c) in enumerate({**inputs, "mix": master}.items()):
-            c.update(engine.levels[key])
+        for i, (key, c) in enumerate(strips.items()):
+            c.update(engine.meters[key])
             if key != "mix":
-                connected = s[8] if not i else i - 1 in engine.confirmed
                 delay = c.delay.get_value_as_int()
                 desc = c.desc + (f" · +{delay} ms" if delay else "")
-                if running and not connected and not c.mute.get_active() and not s[1]:
-                    desc += " · Waiting for input"
+                if i:
+                    desc += STATUS.get(engine.status.get(key, "connecting"), "")
+                elif not running:
+                    desc += " · Capture stopped"
+                elif not s[8]:
+                    desc += " · Off in Capture"
                 if c.desc_label.get_text() != desc:
                     c.desc_label.set_text(desc)
                     c.desc_label.set_tooltip_text(desc)
