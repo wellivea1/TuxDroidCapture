@@ -182,6 +182,10 @@ static void on_session_decoded_frame(const TdcDecodedFrame *frame, void *userdat
 
     if (out_ok) {
         if (s->deps.outputs != NULL) {
+            tdc_outputs_set_video_gate(s->deps.outputs,
+                                       s->plan.token.session_gen,
+                                       s->video_epoch,
+                                       TDC_VIDEO_CONTENT_LIVE_FRAME);
             (void)tdc_outputs_publish_video_frame(s->deps.outputs,
                                                   s->out_nv12, nv12_bytes,
                                                   out_w, out_h,
@@ -329,6 +333,30 @@ static void *session_thread_main(void *arg)
             continue;
         }
 
+        if (hdr.type == TDC_WIRE_MSG_SESSION && hdr.stream == TDC_WIRE_STREAM_VIDEO) {
+            if (session_started_emitted) {
+                s->video_epoch++;
+                if (vdec != NULL) {
+                    tdc_video_decoder_request_keyframe(vdec);
+                }
+                if (s->deps.outputs != NULL) {
+                    tdc_outputs_set_video_gate(s->deps.outputs,
+                                               s->plan.token.session_gen,
+                                               s->video_epoch,
+                                               TDC_VIDEO_CONTENT_RECONFIGURING_SLATE);
+                }
+                TdcEventData ed;
+                memset(&ed, 0, sizeof(ed));
+                ed.video_epoch.video_epoch = s->video_epoch;
+                ed.video_epoch.source_size.width = hdr.width;
+                ed.video_epoch.source_size.height = hdr.height;
+                ed.video_epoch.client_resized = ((hdr.flags & TDC_WIRE_FLAG_CLIENT_RESIZED) != 0u);
+                ed.video_epoch.awaiting_keyframe = true;
+                session_emit(s, TDC_EVENT_VIDEO_EPOCH_CHANGED, TDC_ORIGIN_VIDEO_PIPELINE, TDC_OK, &ed);
+            }
+            continue;
+        }
+
         if (hdr.type == TDC_WIRE_MSG_OPEN) {
             if (hdr.stream == TDC_WIRE_STREAM_VIDEO) {
                 if (vdec != NULL) {
@@ -452,6 +480,9 @@ static void *session_thread_main(void *arg)
         }
     }
 
+    if (s->export_fd >= 0) {
+        (void)shutdown(s->export_fd, SHUT_RDWR);
+    }
     if (s->vk_renderer != NULL) {
         tdc_vk_renderer_destroy(s->vk_renderer);
         s->vk_renderer = NULL;

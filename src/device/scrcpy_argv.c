@@ -1,5 +1,7 @@
 #include "scrcpy_argv.h"
+#include "tdc/protocol.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -88,11 +90,20 @@ TdcError tdc_scrcpy_build_argv(const char *scrcpy_exe,
             if (n <= 0 || (size_t)n >= sizeof(arg) || !push_arg(out_argv, arg)) {
                 return TDC_ERR_CAPACITY;
             }
+        } else {
+            /* Bound Auto camera capture to <= 1920 on sensor aspect ratio so
+             * high-MP phone cameras (e.g. 4080x3072) never exceed Export
+             * Protocol v4's TDC_FRAME_MAX_DIM (3840) limit or pick 1:1 crops. */
+            if (!push_kv_u32(out_argv, "--max-size=", 1920u)
+                || !push_arg(out_argv, "--camera-ar=sensor")) {
+                return TDC_ERR_CAPACITY;
+            }
         }
         if (prof->fps > 0u && !push_kv_u32(out_argv, "--camera-fps=", prof->fps)) {
             return TDC_ERR_CAPACITY;
         }
-        if (prof->source.camera.hardware_zoom > 0.0) {
+        if (prof->source.camera.hardware_zoom > 0.0
+            && fabs(prof->source.camera.hardware_zoom - 1.0) >= 1e-3) {
             char arg[64];
             int n = snprintf(arg, sizeof(arg), "--camera-zoom=%.3f",
                              prof->source.camera.hardware_zoom);
@@ -111,7 +122,14 @@ TdcError tdc_scrcpy_build_argv(const char *scrcpy_exe,
             uint32_t max_dim = (prof->size.width > prof->size.height)
                                    ? prof->size.width
                                    : prof->size.height;
+            if (max_dim > TDC_FRAME_MAX_DIM) {
+                max_dim = TDC_FRAME_MAX_DIM;
+            }
             if (!push_kv_u32(out_argv, "--max-size=", max_dim)) {
+                return TDC_ERR_CAPACITY;
+            }
+        } else {
+            if (!push_kv_u32(out_argv, "--max-size=", 1920u)) {
                 return TDC_ERR_CAPACITY;
             }
         }

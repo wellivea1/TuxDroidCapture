@@ -150,6 +150,27 @@ static gboolean deliver_event_on_main(gpointer data)
 
         b->sink(&me->event, b->sink_user_data);
 
+        /* Reap failed/stopped capture child immediately if no session op remains active. */
+        if ((me->event.kind == TDC_EVENT_SESSION_FAILED
+             || me->event.kind == TDC_EVENT_SESSION_STOPPED)
+            && b->session != NULL) {
+            bool keep_session = false;
+            if (b->controller != NULL) {
+                const TdcStateSnapshot *after = tdc_controller_snapshot(b->controller);
+                if (after != NULL && after->operations[TDC_OP_SESSION].active) {
+                    keep_session = true;
+                }
+            }
+            if (!keep_session) {
+                tdc_media_session_stop_and_destroy(b->session);
+                b->session = NULL;
+                if (b->v4l2_sink != NULL) {
+                    tdc_v4l2_sink_close(b->v4l2_sink);
+                    b->v4l2_sink = NULL;
+                }
+            }
+        }
+
         /* Advance QR wait state after discovery/pairing events settle. */
         check_qr_wait_on_main(b);
 
@@ -1414,6 +1435,16 @@ static void linux_cancel(TdcBackend *backend, TdcOperationToken token)
     tdc_pairing_secret_scrub(old_sec);
     if (old_slot >= 0) {
         release_op_slot(b, old_slot);
+    }
+    if (token.kind == TDC_OP_SESSION) {
+        if (b->session != NULL) {
+            tdc_media_session_stop_and_destroy(b->session);
+            b->session = NULL;
+        }
+        if (b->v4l2_sink != NULL) {
+            tdc_v4l2_sink_close(b->v4l2_sink);
+            b->v4l2_sink = NULL;
+        }
     }
 }
 

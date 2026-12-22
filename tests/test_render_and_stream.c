@@ -158,6 +158,22 @@ static void test_scrcpy_argv_builder(void)
         if (strcmp(args.argv[i], "--video-codec=h265") == 0) found_codec = true;
     }
     assert(found_fd && found_phys && found_mic && found_codec);
+
+    /* Auto camera resolution MUST bound capture to <= 1920 on sensor AR so
+     * high-MP cameras (>3840) never trip Export Protocol v4 shape bounds. */
+    TdcLaunchPlan auto_plan;
+    memset(&auto_plan, 0, sizeof(auto_plan));
+    strcpy(auto_plan.transport.serial, "192.168.0.132:42447");
+    tdc_capture_profile_defaults(TDC_SOURCE_CAMERA, &auto_plan.profile.requested);
+    TdcScrcpyArgv auto_args;
+    assert(tdc_scrcpy_build_argv("/usr/bin/scrcpy-tdc", &auto_plan, 7, &auto_args) == TDC_OK);
+    bool found_max = false, found_ar = false, found_zoom = false;
+    for (size_t i = 0u; i < auto_args.argc; ++i) {
+        if (strcmp(auto_args.argv[i], "--max-size=1920") == 0) found_max = true;
+        if (strcmp(auto_args.argv[i], "--camera-ar=sensor") == 0) found_ar = true;
+        if (strncmp(auto_args.argv[i], "--camera-zoom=", 14u) == 0) found_zoom = true;
+    }
+    assert(found_max && found_ar && !found_zoom);
 }
 
 static void test_scrcpy_capability_parser(void)
@@ -182,7 +198,11 @@ static void test_scrcpy_capability_parser(void)
     assert(caps.physical_camera_extension);
     assert(caps.camera_supported && caps.camera_count == 3u);
     assert(caps.cameras[0].camera.kind == TDC_CAMERA_LOGICAL);
-    assert(caps.cameras[0].size_count == 3u);
+    /* 4000x3000 exceeds TDC_FRAME_MAX_DIM (3840) and must be filtered out;
+     * 1920x1080 and 1280x720 must inherit max_fps=60 from the camera header. */
+    assert(caps.cameras[0].size_count == 2u);
+    assert(caps.cameras[0].sizes[0].size.width == 1920u && caps.cameras[0].sizes[0].max_fps == 60u);
+    assert(caps.cameras[2].size_count == 1u && caps.cameras[2].sizes[0].size.width == 3264u);
     assert(caps.cameras[1].camera.kind == TDC_CAMERA_PHYSICAL);
     assert(strcmp(caps.cameras[1].camera.camera_id, "0") == 0);
     assert(strcmp(caps.cameras[1].camera.physical_id, "2") == 0);

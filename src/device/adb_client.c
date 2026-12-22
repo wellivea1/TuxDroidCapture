@@ -3,6 +3,7 @@
 #include "adb_client.h"
 #include "platform_internal.h"
 #include "process.h"
+#include "tdc/protocol.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -426,7 +427,19 @@ static bool parse_double_after(const char *line, const char *key, double *out_va
     return true;
 }
 
-static void parse_camera_line(const char *line, TdcCapabilities *caps, int *cur_cam_idx)
+static bool camera_shape_within_protocol(unsigned long w, unsigned long h)
+{
+    return w >= 64u && h >= 64u
+        && w >= TDC_FRAME_MIN_DIM && h >= TDC_FRAME_MIN_DIM
+        && w <= TDC_FRAME_MAX_DIM && h <= TDC_FRAME_MAX_DIM
+        && (w & 1u) == 0u && (h & 1u) == 0u
+        && (uint64_t)w * (uint64_t)h <= (uint64_t)TDC_FRAME_MAX_PIXELS;
+}
+
+static void parse_camera_line(const char *line,
+                              TdcCapabilities *caps,
+                              int *cur_cam_idx,
+                              uint32_t *cur_cam_max_fps)
 {
     const char *id_pos = strstr(line, "--camera-id=");
     if (id_pos == NULL || caps->camera_count >= TDC_MAX_CAMERAS) {
@@ -505,7 +518,10 @@ static void parse_camera_line(const char *line, TdcCapabilities *caps, int *cur_
     }
 
     uint32_t max_fps = parse_max_fps_in_braces(line);
-    /* Seed sensor size from header line if present (e.g. "back, 1920x1080,"). */
+    if (cur_cam_max_fps != NULL) {
+        *cur_cam_max_fps = max_fps;
+    }
+    /* Seed sensor size from header line if valid within Export Protocol v4 bounds. */
     const char *paren = strchr(line, '(');
     if (paren != NULL) {
         const char *scan = paren;
@@ -518,7 +534,7 @@ static void parse_camera_line(const char *line, TdcCapabilities *caps, int *cur_
                 }
                 unsigned long w = strtoul(wstart, NULL, 10);
                 unsigned long h = strtoul(scan + 1, NULL, 10);
-                if (w >= 64u && w <= 8192u && h >= 64u && h <= 8192u) {
+                if (camera_shape_within_protocol(w, h)) {
                     cam->sizes[0].size.width = (uint32_t)w;
                     cam->sizes[0].size.height = (uint32_t)h;
                     cam->sizes[0].max_fps = max_fps;
@@ -549,6 +565,7 @@ TdcError tdc_scrcpy_parse_capabilities(const char *text,
     out_caps->phone_mic_supported = true;
 
     int cur_cam = -1;
+    uint32_t cur_cam_max_fps = 0u;
     size_t pos = 0u;
     while (pos < length) {
         size_t end = pos;
@@ -568,12 +585,12 @@ TdcError tdc_scrcpy_parse_capabilities(const char *text,
         if (strstr(line, "[TDC camera API 1]") != NULL) {
             out_caps->physical_camera_extension = true;
         } else if (strstr(line, "--camera-id=") != NULL) {
-            parse_camera_line(line, out_caps, &cur_cam);
+            parse_camera_line(line, out_caps, &cur_cam, &cur_cam_max_fps);
         } else if (cur_cam >= 0 && strstr(line, "- ") != NULL) {
             const char *dash = strstr(line, "- ");
             unsigned long w = 0u, h = 0u;
             if (sscanf(dash + 2u, "%lux%lu", &w, &h) == 2
-                && w >= 64u && w <= 8192u && h >= 64u && h <= 8192u) {
+                && camera_shape_within_protocol(w, h)) {
                 TdcCameraInfo *cam = &out_caps->cameras[cur_cam];
                 bool dup = false;
                 for (size_t i = 0u; i < cam->size_count; ++i) {
@@ -584,9 +601,8 @@ TdcError tdc_scrcpy_parse_capabilities(const char *text,
                     }
                 }
                 if (!dup && cam->size_count < TDC_MAX_SIZES) {
-                    uint32_t inherit_fps = (cam->size_count > 0u && cam->sizes[0].max_fps_known)
-                                               ? cam->sizes[0].max_fps
-                                               : 0u;
+                    uint32_t line_fps = parse_max_fps_in_braces(line);
+                    uint32_t inherit_fps = (line_fps > 0u) ? line_fps : cur_cam_max_fps;
                     cam->sizes[cam->size_count].size.width = (uint32_t)w;
                     cam->sizes[cam->size_count].size.height = (uint32_t)h;
                     cam->sizes[cam->size_count].max_fps = inherit_fps;
