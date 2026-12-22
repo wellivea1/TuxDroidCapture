@@ -227,6 +227,7 @@ static void on_session_decoded_frame(const TdcDecodedFrame *frame, void *userdat
                 desc.path = TDC_DIAG_PREVIEW_MEMORY;
                 desc.token.session_gen = s->plan.token.session_gen;
                 desc.token.video_epoch = s->video_epoch;
+                desc.token.composition_rev = comp.composition_rev;
                 desc.token.preview_vis_gen = prev_vis_gen;
                 desc.frame_sequence = s->video_seq;
                 desc.size.width = pw;

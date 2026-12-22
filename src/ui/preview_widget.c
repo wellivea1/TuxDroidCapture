@@ -282,7 +282,7 @@ static void update_placeholder(TdcUiPreview *preview,
                             ? "Virtual output is still running."
                             : NULL,
                         true);
-    } else if (pres->preview_black || preview->texture == NULL) {
+    } else if (preview->texture == NULL) {
         set_placeholder(preview, "Waiting for a preview frame…",
                         NULL, false);
     } else {
@@ -312,9 +312,7 @@ static bool preview_allowed(TdcUiPreview *preview,
         && snap->session == TDC_SESSION_LIVE
         && !snap->preview.hidden
         && snap->preview.consumer_active
-        && !snap->preview.black_placeholder
         && pres->preview_visible
-        && !pres->preview_black
         && gtk_widget_get_mapped(preview->root)
         && gtk_stack_get_visible_child(app->page_stack) == app->capture_page
         && !window_minimized(preview)
@@ -470,6 +468,8 @@ static void upload_frame(TdcUiPreview *preview, TdcPreviewFrame *frame)
     }
 
     size = desc->size;
+    uint64_t frame_seq = desc->frame_sequence;
+    TdcDiagPreviewPath preview_path = desc->path;
 
     switch (desc->kind) {
     case TDC_PREVIEW_KIND_CPU_BGRA:
@@ -508,6 +508,23 @@ static void upload_frame(TdcUiPreview *preview, TdcPreviewFrame *frame)
     preview->texture = texture;
 
     set_placeholder(preview, NULL, NULL, false);
+
+    if (preview->app->controller != NULL
+        && snap->operations[TDC_OP_PREVIEW].active
+        && frame_seq <= snap->health.last_video_sequence) {
+        TdcEvent pev = { 0 };
+
+        pev.kind = TDC_EVENT_PREVIEW_PRESENTED;
+        pev.origin = TDC_ORIGIN_PREVIEW;
+        pev.token = snap->operations[TDC_OP_PREVIEW].token;
+        pev.sequence = snap->operations[TDC_OP_PREVIEW].last_sequence + 1u;
+        pev.observed_at_us = (uint64_t)g_get_monotonic_time();
+        pev.error = TDC_OK;
+        pev.data.preview.frame_sequence = frame_seq;
+        pev.data.preview.path = preview_path;
+        pev.data.preview.presented_at_us = pev.observed_at_us;
+        (void)tdc_controller_receive(preview->app->controller, &pev);
+    }
 }
 
 static gboolean on_fence_ready(gint fd,
@@ -1799,7 +1816,7 @@ void tdc_ui_preview_widget_sync(TdcUiApp *app,
     update_placeholder(preview, snap, pres);
     update_cursor(preview);
 
-    if (allowed && changed) {
+    if (allowed && (changed || preview->texture == NULL)) {
         preview_pull(preview);
     }
 

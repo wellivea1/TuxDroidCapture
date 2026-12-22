@@ -1248,6 +1248,9 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
                 if (snap->revisions.preview_vis_gen != TDC_GENERATION_NONE) {
                     b->preview_vis_gen = snap->revisions.preview_vis_gen;
                 }
+                if (snap->revisions.composition_rev != TDC_REVISION_NONE) {
+                    b->last_composition.composition_rev = snap->revisions.composition_rev;
+                }
             }
         }
 

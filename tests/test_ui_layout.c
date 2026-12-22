@@ -407,6 +407,113 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     pump_ms(60);
     assert(gtk_widget_has_css_class(GTK_WIDGET(ui->window), "td-theme-light"));
 
+    /* Live preview presentation regression: mailbox frame clears black_placeholder & presents. */
+    tdc_ui_show_page(ui, TDC_UI_PAGE_CAPTURE);
+    pump_ms(80);
+    {
+        uint64_t t_now = (uint64_t)g_get_monotonic_time();
+        TdcCommand scmd = { .kind = TDC_CMD_START_CAPTURE, .issued_at_us = t_now };
+        assert(tdc_ui_dispatch(ui, &scmd) == TDC_OK);
+        pump_ms(40);
+
+        const TdcStateSnapshot *lsnap = tdc_controller_snapshot(ctrl);
+        if (lsnap->operations[TDC_OP_PROBE].active) {
+            TdcEvent pev = { 0 };
+            pev.kind = TDC_EVENT_PROBE_COMPLETED;
+            pev.origin = TDC_ORIGIN_CAPABILITY_PROBE;
+            pev.token = lsnap->operations[TDC_OP_PROBE].token;
+            pev.sequence = 1u;
+            pev.observed_at_us = t_now + 500u;
+            pev.data.capabilities.token = tdc_state_probe_token(lsnap);
+            pev.data.capabilities.camera_supported = true;
+            pev.data.capabilities.screen_supported = true;
+            pev.data.capabilities.phone_mic_supported = true;
+            pev.data.capabilities.camera_count = 1u;
+            pev.data.capabilities.cameras[0].camera.kind = TDC_CAMERA_LOGICAL;
+            snprintf(pev.data.capabilities.cameras[0].camera.camera_id, 16, "0");
+            pev.data.capabilities.cameras[0].facing = TDC_CAMERA_FACING_BACK;
+            pev.data.capabilities.cameras[0].size_count = 1u;
+            pev.data.capabilities.cameras[0].sizes[0] = (TdcCaptureSize){ .size = { 64u, 64u }, .max_fps = 30u, .max_fps_known = true };
+            pev.data.capabilities.display_count = 1u;
+            pev.data.capabilities.displays[0].display_id = 0u;
+            snprintf(pev.data.capabilities.displays[0].name, 64, "Built-in");
+            tdc_fake_backend_emit(&fake, &pev);
+            lsnap = tdc_controller_snapshot(ctrl);
+        }
+        assert(lsnap->operations[TDC_OP_SESSION].active);
+        TdcOperationToken stok = lsnap->operations[TDC_OP_SESSION].token;
+
+        TdcEvent started = { 0 };
+        started.kind = TDC_EVENT_SESSION_STARTED;
+        started.origin = TDC_ORIGIN_SESSION;
+        started.token = stok;
+        started.sequence = 1u;
+        started.observed_at_us = t_now + 1000u;
+        started.data.session_started.effective.valid = true;
+        started.data.session_started.effective.token = tdc_state_session_token(lsnap);
+        started.data.session_started.effective.applied_draft_rev = lsnap->active_plan.profile.draft_rev;
+        started.data.session_started.effective.applied_validated_rev = lsnap->active_plan.profile.validated_rev;
+        started.data.session_started.effective.actual = lsnap->active_plan.profile.requested;
+        started.data.session_started.effective.start_options = lsnap->active_plan.start_options;
+        started.data.session_started.video_epoch =
+            (lsnap->revisions.video_epoch != TDC_GENERATION_NONE) ? lsnap->revisions.video_epoch : 1u;
+        started.data.session_started.initial_size = (TdcSize){ 64u, 64u };
+        started.data.session_started.video_enabled = true;
+        started.data.session_started.audio_enabled = false;
+        tdc_fake_backend_emit(&fake, &started);
+
+        lsnap = tdc_controller_snapshot(ctrl);
+        TdcEvent vframe = { 0 };
+        vframe.kind = TDC_EVENT_VIDEO_FRAME_READY;
+        vframe.origin = TDC_ORIGIN_VIDEO_PIPELINE;
+        vframe.token = stok;
+        vframe.sequence = 2u;
+        vframe.observed_at_us = t_now + 2000u;
+        vframe.data.video_frame.video_epoch = lsnap->revisions.video_epoch;
+        vframe.data.video_frame.frame_sequence = 1u;
+        vframe.data.video_frame.source_size = (TdcSize){ 64u, 64u };
+        vframe.data.video_frame.keyframe = true;
+        tdc_fake_backend_emit(&fake, &vframe);
+        tdc_ui_app_notify_state_changed(ui);
+        pump_ms(60);
+
+        lsnap = tdc_controller_snapshot(ctrl);
+        assert(lsnap->session == TDC_SESSION_LIVE);
+        assert(lsnap->preview.black_placeholder);
+
+        uint8_t *bgra = (uint8_t *)calloc(64u * 64u * 4u, 1u);
+        assert(bgra != NULL);
+        memset(bgra, 0xCC, 64u * 64u * 4u);
+        TdcPreviewFrameDesc pdesc = { 0 };
+        pdesc.kind = TDC_PREVIEW_KIND_CPU_BGRA;
+        pdesc.path = TDC_DIAG_PREVIEW_MEMORY;
+        pdesc.token = tdc_state_preview_token(lsnap);
+        pdesc.frame_sequence = 1u;
+        pdesc.size = (TdcSize){ 64u, 64u };
+        pdesc.ready_at_us = t_now + 2500u;
+        pdesc.payload.cpu.pixels = bgra;
+        pdesc.payload.cpu.stride = 64u * 4u;
+        pdesc.payload.cpu.bytes = 64u * 64u * 4u;
+
+        TdcPreviewFrame *pf = tdc_preview_frame_create(&pdesc, NULL, NULL);
+        assert(pf != NULL);
+        assert(tdc_preview_mailbox_publish(fake.mailbox, pf));
+        tdc_preview_frame_unref(pf);
+
+        tdc_ui_app_notify_preview_ready(ui);
+        pump_ms(80);
+
+        lsnap = tdc_controller_snapshot(ctrl);
+        assert(lsnap->preview.has_presented_frame);
+        assert(!lsnap->preview.black_placeholder);
+        assert(!tdc_controller_presentation(ctrl).preview_black);
+
+        TdcCommand stop_cmd = { .kind = TDC_CMD_STOP_CAPTURE, .issued_at_us = (uint64_t)g_get_monotonic_time() };
+        assert(tdc_ui_dispatch(ui, &stop_cmd) == TDC_OK);
+        pump_ms(40);
+        free(bgra);
+    }
+
     tdc_ui_app_destroy(ui);
     tdc_controller_destroy(ctrl);
     tdc_fake_backend_destroy(&fake);
