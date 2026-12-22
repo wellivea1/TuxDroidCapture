@@ -72,4 +72,21 @@ bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
                              uint8_t *out_nv12,
                              size_t out_nv12_cap);
 
+/* Executes output + optional separate-scaler/size preview composition in a
+ * SINGLE Vulkan submission (1 YUV upload, 1 color/rotate pass, persistent
+ * output and preview targets, cached readback, 1 fence wait). */
+bool tdc_vk_renderer_compose_dual(TdcVkRenderer *vk,
+                                  const TdcCpuSourceFrame *src,
+                                  const TdcComposition *comp,
+                                  uint32_t out_width,
+                                  uint32_t out_height,
+                                  uint8_t *out_bgra,
+                                  size_t out_bgra_cap,
+                                  uint8_t *out_nv12,
+                                  size_t out_nv12_cap,
+                                  uint32_t prev_width,
+                                  uint32_t prev_height,
+                                  uint8_t *prev_bgra,
+                                  size_t prev_bgra_cap);
+
 #endif /* TDC_VK_RENDERER_H */

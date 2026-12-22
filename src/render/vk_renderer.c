@@ -31,6 +31,7 @@ typedef struct TdcVkBufRes {
     VkDeviceMemory memory;
     void          *mapped;
     VkDeviceSize   size;
+    bool           coherent;
 } TdcVkBufRes;
 
 struct TdcVkRenderer {
@@ -70,6 +71,7 @@ struct TdcVkRenderer {
     VkDescriptorSet       ds_color;
     VkDescriptorSet       ds_scale_a;
     VkDescriptorSet       ds_scale_b;
+    VkDescriptorSet       ds_prev_scale_b;
     VkDescriptorSet       ds_nv12;
 
     /* Static 2048x1 R32F EWA kernel LUT */
@@ -84,6 +86,8 @@ struct TdcVkRenderer {
     TdcVkImageRes         img_oriented;
     TdcVkImageRes         img_lanczos_h;
     TdcVkImageRes         img_bgra_out;
+    TdcVkImageRes         img_prev_lanczos_h;
+    TdcVkImageRes         img_prev_bgra;
     TdcVkImageRes         img_nv12_y;
     TdcVkImageRes         img_nv12_uv;
 
@@ -206,7 +210,8 @@ static void destroy_buf_res(VkDevice dev, TdcVkBufRes *res)
 static bool ensure_staging_buf(TdcVkRenderer *vk,
                                TdcVkBufRes *res,
                                VkDeviceSize needed,
-                               VkBufferUsageFlags usage)
+                               VkBufferUsageFlags usage,
+                               bool prefer_cached)
 {
     if (res->buffer != VK_NULL_HANDLE && res->size >= needed) {
         return true;
@@ -225,9 +230,30 @@ static bool ensure_staging_buf(TdcVkRenderer *vk,
 
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(vk->device, res->buffer, &req);
-    int mtype = find_memory_type(vk->phys_dev, req.memoryTypeBits,
+    int mtype = -1;
+    bool coherent = true;
+    if (prefer_cached) {
+        /* Prefer HOST_CACHED + HOST_COHERENT (e.g. RADV GTT cached RAM) so CPU
+         * readback memcpy runs at full RAM speed instead of uncached WC speed. */
+        mtype = find_memory_type(vk->phys_dev, req.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                     | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                                     | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mtype < 0) {
+            mtype = find_memory_type(vk->phys_dev, req.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                         | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            if (mtype >= 0) {
+                coherent = false;
+            }
+        }
+    }
+    if (mtype < 0) {
+        mtype = find_memory_type(vk->phys_dev, req.memoryTypeBits,
                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
                                      | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        coherent = true;
+    }
     if (mtype < 0) {
         destroy_buf_res(vk->device, res);
         return false;
@@ -245,6 +271,7 @@ static bool ensure_staging_buf(TdcVkRenderer *vk,
         return false;
     }
     res->size = needed;
+    res->coherent = coherent;
     return true;
 }
 
@@ -596,7 +623,7 @@ static bool init_ewa_lut_texture(TdcVkRenderer *vk)
     }
 
     VkDeviceSize lut_bytes = sizeof(vk->ewa_lut);
-    if (!ensure_staging_buf(vk, &vk->staging_up, lut_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+    if (!ensure_staging_buf(vk, &vk->staging_up, lut_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false)) {
         return false;
     }
     memcpy(vk->staging_up.mapped, vk->ewa_lut, (size_t)lut_bytes);
@@ -736,33 +763,38 @@ static bool init_pipelines(TdcVkRenderer *vk)
 
     VkDescriptorPoolSize dps = {
         .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        .descriptorCount = 16u,
+        .descriptorCount = 24u,
     };
     VkDescriptorPoolCreateInfo dpci;
     memset(&dpci, 0, sizeof(dpci));
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 8u;
+    dpci.maxSets = 10u;
     dpci.poolSizeCount = 1u;
     dpci.pPoolSizes = &dps;
     if (vkCreateDescriptorPool(vk->device, &dpci, NULL, &vk->desc_pool) != VK_SUCCESS) {
         return false;
     }
 
-    VkDescriptorSetLayout layouts[4] = { vk->dsl_3tex, vk->dsl_3tex, vk->dsl_3tex, vk->dsl_1tex };
-    VkDescriptorSet sets[4] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkDescriptorSetLayout layouts[5] = {
+        vk->dsl_3tex, vk->dsl_3tex, vk->dsl_3tex, vk->dsl_3tex, vk->dsl_1tex
+    };
+    VkDescriptorSet sets[5] = {
+        VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE
+    };
     VkDescriptorSetAllocateInfo dsai;
     memset(&dsai, 0, sizeof(dsai));
     dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsai.descriptorPool = vk->desc_pool;
-    dsai.descriptorSetCount = 4u;
+    dsai.descriptorSetCount = 5u;
     dsai.pSetLayouts = layouts;
     if (vkAllocateDescriptorSets(vk->device, &dsai, sets) != VK_SUCCESS) {
         return false;
     }
-    vk->ds_color   = sets[0];
-    vk->ds_scale_a = sets[1];
-    vk->ds_scale_b = sets[2];
-    vk->ds_nv12    = sets[3];
+    vk->ds_color        = sets[0];
+    vk->ds_scale_a      = sets[1];
+    vk->ds_scale_b      = sets[2];
+    vk->ds_prev_scale_b = sets[3];
+    vk->ds_nv12         = sets[4];
 
     return init_ewa_lut_texture(vk);
 }
@@ -988,16 +1020,128 @@ static void update_desc_1tex(VkDevice dev, VkDescriptorSet ds, VkSampler s0, VkI
     vkUpdateDescriptorSets(dev, 1u, &w, 0u, NULL);
 }
 
-bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
+static void record_scale_pass(TdcVkRenderer *vk,
+                              const TdcCompositionRects *rects,
+                              TdcScaler scaler,
+                              double sx,
+                              double sy,
+                              uint32_t ow,
+                              uint32_t oh,
+                              uint32_t dst_w,
+                              uint32_t dst_h,
+                              TdcVkImageRes *img_lanczos_h,
+                              TdcVkImageRes *img_dst_bgra,
+                              VkDescriptorSet ds_scale_b)
+{
+    (void)ow;
+    VkRenderPassBeginInfo rpbi;
+    VkViewport dst_vp = {
+        .x = (float)(rects->destination.x * (double)dst_w),
+        .y = (float)(rects->destination.y * (double)dst_h),
+        .width = (float)(rects->destination.width * (double)dst_w),
+        .height = (float)(rects->destination.height * (double)dst_h),
+        .minDepth = 0.0f,
+        .maxDepth = 1.0f,
+    };
+    VkRect2D dst_sc = { {0, 0}, {dst_w, dst_h} };
+    VkClearValue clear_black = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } };
+
+    if (scaler == TDC_SCALER_LANCZOS_3) {
+        TdcVkPushConstants pc_h = {
+            .axis   = { 1.0f, 0.0f, (float)fmax(1.0, sx), 0.0f },
+            .region = { (float)rects->source.x, 0.0f, (float)rects->source.width, 1.0f },
+        };
+        memset(&rpbi, 0, sizeof(rpbi));
+        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rpbi.renderPass = vk->rp_rgba;
+        rpbi.framebuffer = img_lanczos_h->fb;
+        rpbi.renderArea.extent = (VkExtent2D){ dst_w, oh };
+        vkCmdBeginRenderPass(vk->cmd_buf, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+        VkViewport h_vp = { 0.0f, 0.0f, (float)dst_w, (float)oh, 0.0f, 1.0f };
+        VkRect2D h_sc = { {0, 0}, {dst_w, oh} };
+        vkCmdSetViewport(vk->cmd_buf, 0u, 1u, &h_vp);
+        vkCmdSetScissor(vk->cmd_buf, 0u, 1u, &h_sc);
+        vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipe_scale_rgba);
+        vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                vk->pl_3tex, 0u, 1u, &vk->ds_scale_a, 0u, NULL);
+        vkCmdPushConstants(vk->cmd_buf, vk->pl_3tex,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0u, sizeof(pc_h), &pc_h);
+        vkCmdDraw(vk->cmd_buf, 4u, 1u, 0u, 0u);
+        vkCmdEndRenderPass(vk->cmd_buf);
+
+        TdcVkPushConstants pc_v = {
+            .axis   = { 0.0f, 1.0f, (float)fmax(1.0, sy), 0.0f },
+            .region = { 0.0f, (float)rects->source.y, 1.0f, (float)rects->source.height },
+        };
+        memset(&rpbi, 0, sizeof(rpbi));
+        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rpbi.renderPass = vk->rp_bgra;
+        rpbi.framebuffer = img_dst_bgra->fb;
+        rpbi.renderArea.extent = (VkExtent2D){ dst_w, dst_h };
+        rpbi.clearValueCount = 1u;
+        rpbi.pClearValues = &clear_black;
+        vkCmdBeginRenderPass(vk->cmd_buf, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+        vkCmdSetViewport(vk->cmd_buf, 0u, 1u, &dst_vp);
+        vkCmdSetScissor(vk->cmd_buf, 0u, 1u, &dst_sc);
+        vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipe_scale_bgra);
+        vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                vk->pl_3tex, 0u, 1u, &ds_scale_b, 0u, NULL);
+        vkCmdPushConstants(vk->cmd_buf, vk->pl_3tex,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0u, sizeof(pc_v), &pc_v);
+        vkCmdDraw(vk->cmd_buf, 4u, 1u, 0u, 0u);
+        vkCmdEndRenderPass(vk->cmd_buf);
+    } else {
+        float mode = 2.0f;
+        if (scaler == TDC_SCALER_EWA_LANCZOS_SHARP) mode = 1.0f;
+        else if (scaler == TDC_SCALER_NEAREST)      mode = 3.0f;
+
+        TdcVkPushConstants pc_s = {
+            .axis   = { (float)fmax(1.0, sx), (float)fmax(1.0, sy), 0.0f, mode },
+            .region = {
+                (float)rects->source.x, (float)rects->source.y,
+                (float)rects->source.width, (float)rects->source.height
+            },
+        };
+        memset(&rpbi, 0, sizeof(rpbi));
+        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rpbi.renderPass = vk->rp_bgra;
+        rpbi.framebuffer = img_dst_bgra->fb;
+        rpbi.renderArea.extent = (VkExtent2D){ dst_w, dst_h };
+        rpbi.clearValueCount = 1u;
+        rpbi.pClearValues = &clear_black;
+        vkCmdBeginRenderPass(vk->cmd_buf, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+        vkCmdSetViewport(vk->cmd_buf, 0u, 1u, &dst_vp);
+        vkCmdSetScissor(vk->cmd_buf, 0u, 1u, &dst_sc);
+        vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipe_scale_bgra);
+        vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                vk->pl_3tex, 0u, 1u, &vk->ds_scale_a, 0u, NULL);
+        vkCmdPushConstants(vk->cmd_buf, vk->pl_3tex,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0u, sizeof(pc_s), &pc_s);
+        vkCmdDraw(vk->cmd_buf, 4u, 1u, 0u, 0u);
+        vkCmdEndRenderPass(vk->cmd_buf);
+    }
+}
+
+static bool compose_internal(TdcVkRenderer *vk,
                              const TdcCpuSourceFrame *src,
                              const TdcComposition *comp,
-                             TdcCompositionTarget target,
+                             TdcCompositionTarget primary_target,
                              uint32_t out_width,
                              uint32_t out_height,
                              uint8_t *out_bgra,
                              size_t out_bgra_cap,
                              uint8_t *out_nv12,
-                             size_t out_nv12_cap)
+                             size_t out_nv12_cap,
+                             uint32_t prev_width,
+                             uint32_t prev_height,
+                             uint8_t *prev_bgra,
+                             size_t prev_bgra_cap)
 {
     if (vk == NULL || !vk->shaders_ready || src == NULL || src->data == NULL
         || comp == NULL || src->width < 2u || src->height < 2u
@@ -1019,7 +1163,9 @@ bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
         return false;
     }
 
+    bool do_prev = (prev_bgra != NULL && prev_width >= 2u && prev_height >= 2u);
     size_t bgra_bytes = (size_t)out_width * (size_t)out_height * 4u;
+    size_t prev_bytes = do_prev ? ((size_t)prev_width * (size_t)prev_height * 4u) : 0u;
     size_t nv12_y_bytes = (size_t)out_width * (size_t)out_height;
     size_t nv12_uv_bytes = (size_t)(out_width / 2u) * (size_t)(out_height / 2u) * 2u;
     size_t nv12_total = nv12_y_bytes + nv12_uv_bytes;
@@ -1027,6 +1173,9 @@ bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
         return false;
     }
     if (out_nv12 != NULL && out_nv12_cap < nv12_total) {
+        return false;
+    }
+    if (do_prev && prev_bgra_cap < prev_bytes) {
         return false;
     }
 
@@ -1047,8 +1196,28 @@ bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
     double max_downscale = fmax(sx, sy);
 
     TdcScalerSelection ssel;
-    if (tdc_composition_select_scaler(comp, target, max_downscale, false, &ssel) != TDC_OK) {
+    if (tdc_composition_select_scaler(comp, primary_target, max_downscale, false, &ssel) != TDC_OK) {
         ssel.effective = TDC_SCALER_BILINEAR;
+    }
+
+    TdcCompositionRects prev_rects;
+    TdcScalerSelection prev_ssel;
+    double psx = 1.0, psy = 1.0;
+    if (do_prev) {
+        if (tdc_composition_rects(comp, (TdcSize){sw, sh},
+                                  (TdcSize){prev_width, prev_height}, &prev_rects) != TDC_OK) {
+            return false;
+        }
+        double pdw = fmax(1.0, prev_rects.destination.width * (double)prev_width);
+        double pdh = fmax(1.0, prev_rects.destination.height * (double)prev_height);
+        double psw = fmax(1.0, prev_rects.source.width * (double)ow);
+        double psh = fmax(1.0, prev_rects.source.height * (double)oh);
+        psx = psw / pdw;
+        psy = psh / pdh;
+        if (tdc_composition_select_scaler(comp, TDC_COMPOSITION_PREVIEW,
+                                          fmax(psx, psy), false, &prev_ssel) != TDC_OK) {
+            prev_ssel.effective = TDC_SCALER_BILINEAR;
+        }
     }
 
     bool is_nv12 = (src->format == TDC_DIAG_VIDEO_NV12);
@@ -1075,6 +1244,20 @@ bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
         }
     }
 
+    if (do_prev) {
+        if (!ensure_image_2d(vk, &vk->img_prev_bgra, prev_width, prev_height, VK_FORMAT_B8G8R8A8_UNORM,
+                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+                                 | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, vk->rp_bgra)) {
+            return false;
+        }
+        if (prev_ssel.effective == TDC_SCALER_LANCZOS_3) {
+            if (!ensure_image_2d(vk, &vk->img_prev_lanczos_h, prev_width, oh, VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, vk->rp_rgba)) {
+                return false;
+            }
+        }
+    }
+
     if (out_nv12 != NULL) {
         if (!ensure_image_2d(vk, &vk->img_nv12_y, out_width, out_height, VK_FORMAT_R8_UNORM,
                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, vk->rp_r8)
@@ -1085,12 +1268,13 @@ bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
     }
 
     VkDeviceSize down_needed = (out_bgra != NULL ? bgra_bytes : 0u)
-                             + (out_nv12 != NULL ? nv12_total : 0u);
+                             + (out_nv12 != NULL ? nv12_total : 0u)
+                             + (do_prev ? prev_bytes : 0u);
     if (down_needed == 0u) {
         return true;
     }
-    if (!ensure_staging_buf(vk, &vk->staging_up, min_src, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
-        || !ensure_staging_buf(vk, &vk->staging_down, down_needed, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+    if (!ensure_staging_buf(vk, &vk->staging_up, min_src, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false)
+        || !ensure_staging_buf(vk, &vk->staging_down, down_needed, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) {
         return false;
     }
 
@@ -1110,6 +1294,12 @@ bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
         update_desc_3tex(vk->device, vk->ds_scale_b,
                          vk->samp_nearest, vk->img_lanczos_h.view,
                          vk->samp_linear,  vk->img_lanczos_h.view,
+                         vk->samp_linear,  vk->lut_img.view);
+    }
+    if (do_prev && prev_ssel.effective == TDC_SCALER_LANCZOS_3) {
+        update_desc_3tex(vk->device, vk->ds_prev_scale_b,
+                         vk->samp_nearest, vk->img_prev_lanczos_h.view,
+                         vk->samp_linear,  vk->img_prev_lanczos_h.view,
                          vk->samp_linear,  vk->lut_img.view);
     }
     if (out_nv12 != NULL) {
@@ -1212,100 +1402,16 @@ bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
     vkCmdDraw(vk->cmd_buf, 4u, 1u, 0u, 0u);
     vkCmdEndRenderPass(vk->cmd_buf);
 
-    /* PASS 2: scale.frag.spv -> img_bgra_out (with opaque black Fit margins) */
-    VkViewport dst_vp = {
-        .x = (float)(rects.destination.x * (double)out_width),
-        .y = (float)(rects.destination.y * (double)out_height),
-        .width = (float)(rects.destination.width * (double)out_width),
-        .height = (float)(rects.destination.height * (double)out_height),
-        .minDepth = 0.0f,
-        .maxDepth = 1.0f,
-    };
-    VkRect2D dst_sc = { {0, 0}, {out_width, out_height} };
-    VkClearValue clear_black = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } };
+    /* PASS 2a: Output scale -> img_bgra_out */
+    record_scale_pass(vk, &rects, ssel.effective, sx, sy, ow, oh,
+                      out_width, out_height,
+                      &vk->img_lanczos_h, &vk->img_bgra_out, vk->ds_scale_b);
 
-    if (ssel.effective == TDC_SCALER_LANCZOS_3) {
-        /* 2a: Horizontal Lanczos-3 pass into img_lanczos_h (out_width x oh) */
-        TdcVkPushConstants pc_h = {
-            .axis   = { 1.0f, 0.0f, (float)fmax(1.0, sx), 0.0f },
-            .region = { (float)rects.source.x, 0.0f, (float)rects.source.width, 1.0f },
-        };
-        memset(&rpbi, 0, sizeof(rpbi));
-        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        rpbi.renderPass = vk->rp_rgba;
-        rpbi.framebuffer = vk->img_lanczos_h.fb;
-        rpbi.renderArea.extent = (VkExtent2D){ out_width, oh };
-        vkCmdBeginRenderPass(vk->cmd_buf, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-
-        VkViewport h_vp = { 0.0f, 0.0f, (float)out_width, (float)oh, 0.0f, 1.0f };
-        VkRect2D h_sc = { {0, 0}, {out_width, oh} };
-        vkCmdSetViewport(vk->cmd_buf, 0u, 1u, &h_vp);
-        vkCmdSetScissor(vk->cmd_buf, 0u, 1u, &h_sc);
-        vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipe_scale_rgba);
-        vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                vk->pl_3tex, 0u, 1u, &vk->ds_scale_a, 0u, NULL);
-        vkCmdPushConstants(vk->cmd_buf, vk->pl_3tex,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0u, sizeof(pc_h), &pc_h);
-        vkCmdDraw(vk->cmd_buf, 4u, 1u, 0u, 0u);
-        vkCmdEndRenderPass(vk->cmd_buf);
-
-        /* 2b: Vertical Lanczos-3 pass into img_bgra_out (dst_vp) */
-        TdcVkPushConstants pc_v = {
-            .axis   = { 0.0f, 1.0f, (float)fmax(1.0, sy), 0.0f },
-            .region = { 0.0f, (float)rects.source.y, 1.0f, (float)rects.source.height },
-        };
-        memset(&rpbi, 0, sizeof(rpbi));
-        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        rpbi.renderPass = vk->rp_bgra;
-        rpbi.framebuffer = vk->img_bgra_out.fb;
-        rpbi.renderArea.extent = (VkExtent2D){ out_width, out_height };
-        rpbi.clearValueCount = 1u;
-        rpbi.pClearValues = &clear_black;
-        vkCmdBeginRenderPass(vk->cmd_buf, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-
-        vkCmdSetViewport(vk->cmd_buf, 0u, 1u, &dst_vp);
-        vkCmdSetScissor(vk->cmd_buf, 0u, 1u, &dst_sc);
-        vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipe_scale_bgra);
-        vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                vk->pl_3tex, 0u, 1u, &vk->ds_scale_b, 0u, NULL);
-        vkCmdPushConstants(vk->cmd_buf, vk->pl_3tex,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0u, sizeof(pc_v), &pc_v);
-        vkCmdDraw(vk->cmd_buf, 4u, 1u, 0u, 0u);
-        vkCmdEndRenderPass(vk->cmd_buf);
-    } else {
-        /* Single-pass EWA Lanczos Sharp (w=1), Bilinear (w=2), or Nearest (w=3). */
-        float mode = 2.0f;
-        if (ssel.effective == TDC_SCALER_EWA_LANCZOS_SHARP) mode = 1.0f;
-        else if (ssel.effective == TDC_SCALER_NEAREST)      mode = 3.0f;
-
-        TdcVkPushConstants pc_s = {
-            .axis   = { (float)fmax(1.0, sx), (float)fmax(1.0, sy), 0.0f, mode },
-            .region = {
-                (float)rects.source.x, (float)rects.source.y,
-                (float)rects.source.width, (float)rects.source.height
-            },
-        };
-        memset(&rpbi, 0, sizeof(rpbi));
-        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        rpbi.renderPass = vk->rp_bgra;
-        rpbi.framebuffer = vk->img_bgra_out.fb;
-        rpbi.renderArea.extent = (VkExtent2D){ out_width, out_height };
-        rpbi.clearValueCount = 1u;
-        rpbi.pClearValues = &clear_black;
-        vkCmdBeginRenderPass(vk->cmd_buf, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-
-        vkCmdSetViewport(vk->cmd_buf, 0u, 1u, &dst_vp);
-        vkCmdSetScissor(vk->cmd_buf, 0u, 1u, &dst_sc);
-        vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipe_scale_bgra);
-        vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                vk->pl_3tex, 0u, 1u, &vk->ds_scale_a, 0u, NULL);
-        vkCmdPushConstants(vk->cmd_buf, vk->pl_3tex,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0u, sizeof(pc_s), &pc_s);
-        vkCmdDraw(vk->cmd_buf, 4u, 1u, 0u, 0u);
-        vkCmdEndRenderPass(vk->cmd_buf);
+    /* PASS 2b (optional): Preview scale -> dedicated img_prev_bgra (same submission!) */
+    if (do_prev) {
+        record_scale_pass(vk, &prev_rects, prev_ssel.effective, psx, psy, ow, oh,
+                          prev_width, prev_height,
+                          &vk->img_prev_lanczos_h, &vk->img_prev_bgra, vk->ds_prev_scale_b);
     }
 
     /* PASS 3 (optional): nv12_pack.frag.spv -> GPU BT.709 NV12 Y & UV planes */
@@ -1355,9 +1461,10 @@ bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
         vkCmdEndRenderPass(vk->cmd_buf);
     }
 
-    /* Readback copies into persistent host-visible staging_down buffer. */
+    /* Readback copies into persistent cached host-visible staging_down buffer. */
     VkDeviceSize down_off = 0u;
     VkDeviceSize bgra_off = 0u;
+    VkDeviceSize prev_off = 0u;
     VkDeviceSize nv12_off = 0u;
 
     if (out_bgra != NULL) {
@@ -1378,6 +1485,26 @@ bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                vk->staging_down.buffer, 1u, &rcpy);
         down_off += bgra_bytes;
+    }
+
+    if (do_prev) {
+        cmd_barrier_image(vk->cmd_buf, vk->img_prev_bgra.image,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                          VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT);
+        prev_off = down_off;
+        VkBufferImageCopy rcpy;
+        memset(&rcpy, 0, sizeof(rcpy));
+        rcpy.bufferOffset = prev_off;
+        rcpy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        rcpy.imageSubresource.layerCount = 1u;
+        rcpy.imageExtent = (VkExtent3D){ prev_width, prev_height, 1u };
+        vkCmdCopyImageToBuffer(vk->cmd_buf, vk->img_prev_bgra.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               vk->staging_down.buffer, 1u, &rcpy);
+        down_off += prev_bytes;
     }
 
     if (out_nv12 != NULL) {
@@ -1415,14 +1542,67 @@ bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
         return false;
     }
 
+    if (!vk->staging_down.coherent) {
+        VkMappedMemoryRange mr;
+        memset(&mr, 0, sizeof(mr));
+        mr.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        mr.memory = vk->staging_down.memory;
+        mr.offset = 0u;
+        mr.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(vk->device, 1u, &mr);
+    }
+
     const uint8_t *mapped = (const uint8_t *)vk->staging_down.mapped;
     if (out_bgra != NULL) {
         memcpy(out_bgra, mapped + bgra_off, bgra_bytes);
+    }
+    if (do_prev) {
+        memcpy(prev_bgra, mapped + prev_off, prev_bytes);
     }
     if (out_nv12 != NULL) {
         memcpy(out_nv12, mapped + nv12_off, nv12_total);
     }
     return true;
+}
+
+bool tdc_vk_renderer_compose(TdcVkRenderer *vk,
+                             const TdcCpuSourceFrame *src,
+                             const TdcComposition *comp,
+                             TdcCompositionTarget target,
+                             uint32_t out_width,
+                             uint32_t out_height,
+                             uint8_t *out_bgra,
+                             size_t out_bgra_cap,
+                             uint8_t *out_nv12,
+                             size_t out_nv12_cap)
+{
+    return compose_internal(vk, src, comp, target,
+                            out_width, out_height,
+                            out_bgra, out_bgra_cap,
+                            out_nv12, out_nv12_cap,
+                            0u, 0u, NULL, 0u);
+}
+
+bool tdc_vk_renderer_compose_dual(TdcVkRenderer *vk,
+                                  const TdcCpuSourceFrame *src,
+                                  const TdcComposition *comp,
+                                  uint32_t out_width,
+                                  uint32_t out_height,
+                                  uint8_t *out_bgra,
+                                  size_t out_bgra_cap,
+                                  uint8_t *out_nv12,
+                                  size_t out_nv12_cap,
+                                  uint32_t prev_width,
+                                  uint32_t prev_height,
+                                  uint8_t *prev_bgra,
+                                  size_t prev_bgra_cap)
+{
+    return compose_internal(vk, src, comp, TDC_COMPOSITION_OUTPUT,
+                            out_width, out_height,
+                            out_bgra, out_bgra_cap,
+                            out_nv12, out_nv12_cap,
+                            prev_width, prev_height,
+                            prev_bgra, prev_bgra_cap);
 }
 
 void tdc_vk_renderer_destroy(TdcVkRenderer *vk)
@@ -1442,6 +1622,8 @@ void tdc_vk_renderer_destroy(TdcVkRenderer *vk)
         destroy_image_res(vk->device, &vk->img_oriented);
         destroy_image_res(vk->device, &vk->img_lanczos_h);
         destroy_image_res(vk->device, &vk->img_bgra_out);
+        destroy_image_res(vk->device, &vk->img_prev_lanczos_h);
+        destroy_image_res(vk->device, &vk->img_prev_bgra);
         destroy_image_res(vk->device, &vk->img_nv12_y);
         destroy_image_res(vk->device, &vk->img_nv12_uv);
 

@@ -46,9 +46,16 @@ void main() {
     if (pc.axis.w > 0.5) {
         /* EWA Lanczos sharp: radius = 3.2383154841662362 * 0.9812505837223707 */
         vec2 base = floor(pos);
+        ivec2 ibase = ivec2(base);
+        ivec2 max_coord = ivec2(size) - ivec2(1);
         vec2 scale = max(vec2(1.0), pc.axis.xy);
+        vec2 inv_scale = 1.0 / scale;
         const float radius = 3.1775989451360266;
+        const float radius2 = radius * radius;
+        const float lut_scale = 2047.0 / (radius * 2048.0);
+        const float lut_bias = 0.5 / 2048.0;
         ivec2 bound = min(ivec2(16, 16), ivec2(ceil(radius * scale)));
+        vec2 rel = pos - base;
 
         vec3 sum = vec3(0.0);
         float total = 0.0;
@@ -56,18 +63,25 @@ void main() {
         vec3 hi = vec3(0.0);
 
         for (int yy = -bound.y + 1; yy <= bound.y; yy++) {
+            float dy = (rel.y - float(yy)) * inv_scale.y;
+            float dy2 = dy * dy;
+            if (dy2 >= radius2) {
+                continue;
+            }
+            int cy = clamp(ibase.y + yy, 0, max_coord.y);
+            bool in_y01 = (yy >= 0 && yy <= 1);
             for (int xx = -bound.x + 1; xx <= bound.x; xx++) {
-                vec2 at = base + vec2(float(xx), float(yy));
-                float d = length((pos - at) / scale);
-                if (d >= radius) {
+                float dx = (rel.x - float(xx)) * inv_scale.x;
+                float d2 = dx * dx + dy2;
+                if (d2 >= radius2) {
                     continue;
                 }
-                float lut_u = (d / radius * 2047.0 + 0.5) / 2048.0;
-                float w = textureLod(kernel_lut, lut_u, 0.0).r;
-                vec3 px = textureLod(image_nearest, (at + 0.5) / size, 0.0).rgb;
+                float w = textureLod(kernel_lut, sqrt(d2) * lut_scale + lut_bias, 0.0).r;
+                int cx = clamp(ibase.x + xx, 0, max_coord.x);
+                vec3 px = texelFetch(image_nearest, ivec2(cx, cy), 0).rgb;
                 sum += w * px;
                 total += w;
-                if (xx >= 0 && xx <= 1 && yy >= 0 && yy <= 1) {
+                if (in_y01 && xx >= 0 && xx <= 1) {
                     lo = min(lo, px);
                     hi = max(hi, px);
                 }

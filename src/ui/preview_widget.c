@@ -319,13 +319,18 @@ static bool preview_allowed(TdcUiPreview *preview,
         && tdc_state_preview_eligible(snap, tdc_state_preview_token(snap));
 }
 
-static GdkTexture *cpu_texture(const TdcPreviewFrameDesc *desc)
+static void release_texture_frame(gpointer user_data)
+{
+    tdc_preview_frame_unref(user_data);
+}
+
+static GdkTexture *cpu_texture(TdcPreviewFrame *frame,
+                               const TdcPreviewFrameDesc *desc)
 {
     const TdcPreviewCpuData *cpu = &desc->payload.cpu;
     size_t row_bytes;
     size_t required;
     size_t total;
-    uint8_t *copy;
     GBytes *bytes;
     GdkTexture *texture;
 
@@ -349,18 +354,24 @@ static GdkTexture *cpu_texture(const TdcPreviewFrameDesc *desc)
         return NULL;
     }
 
-    copy = g_try_malloc(total);
-    if (copy == NULL) {
-        return NULL;
+    /* Zero-copy fast path: wrap the immutable ref-counted TdcPreviewFrame
+     * directly so the GTK4 main thread avoids a per-frame multi-MB malloc+memcpy. */
+    if ((size_t)cpu->stride == row_bytes) {
+        TdcPreviewFrame *lease = tdc_preview_frame_ref(frame);
+        bytes = g_bytes_new_with_free_func(cpu->pixels, total,
+                                           release_texture_frame, lease);
+    } else {
+        uint8_t *copy = g_try_malloc(total);
+        if (copy == NULL) {
+            return NULL;
+        }
+        for (uint32_t y = 0; y < desc->size.height; ++y) {
+            memcpy(copy + (size_t)y * row_bytes,
+                   cpu->pixels + (size_t)y * cpu->stride,
+                   row_bytes);
+        }
+        bytes = g_bytes_new_take(copy, total);
     }
-
-    for (uint32_t y = 0; y < desc->size.height; ++y) {
-        memcpy(copy + (size_t)y * row_bytes,
-               cpu->pixels + (size_t)y * cpu->stride,
-               row_bytes);
-    }
-
-    bytes = g_bytes_new_take(copy, total);
 
     texture = gdk_memory_texture_new((int)desc->size.width,
                                      (int)desc->size.height,
@@ -370,11 +381,6 @@ static GdkTexture *cpu_texture(const TdcPreviewFrameDesc *desc)
 
     g_bytes_unref(bytes);
     return texture;
-}
-
-static void release_texture_frame(gpointer user_data)
-{
-    tdc_preview_frame_unref(user_data);
 }
 
 /*
@@ -473,7 +479,7 @@ static void upload_frame(TdcUiPreview *preview, TdcPreviewFrame *frame)
 
     switch (desc->kind) {
     case TDC_PREVIEW_KIND_CPU_BGRA:
-        texture = cpu_texture(desc);
+        texture = cpu_texture(frame, desc);
         break;
 
     case TDC_PREVIEW_KIND_DMABUF:
@@ -512,18 +518,23 @@ static void upload_frame(TdcUiPreview *preview, TdcPreviewFrame *frame)
     if (preview->app->controller != NULL
         && snap->operations[TDC_OP_PREVIEW].active
         && frame_seq <= snap->health.last_video_sequence) {
-        TdcEvent pev = { 0 };
+        uint64_t now_us = (uint64_t)g_get_monotonic_time();
+        if (snap->preview.black_placeholder
+            || !snap->preview.has_presented_frame
+            || now_us >= snap->preview.last_presented_at_us + 250000ULL) {
+            TdcEvent pev = { 0 };
 
-        pev.kind = TDC_EVENT_PREVIEW_PRESENTED;
-        pev.origin = TDC_ORIGIN_PREVIEW;
-        pev.token = snap->operations[TDC_OP_PREVIEW].token;
-        pev.sequence = snap->operations[TDC_OP_PREVIEW].last_sequence + 1u;
-        pev.observed_at_us = (uint64_t)g_get_monotonic_time();
-        pev.error = TDC_OK;
-        pev.data.preview.frame_sequence = frame_seq;
-        pev.data.preview.path = preview_path;
-        pev.data.preview.presented_at_us = pev.observed_at_us;
-        (void)tdc_controller_receive(preview->app->controller, &pev);
+            pev.kind = TDC_EVENT_PREVIEW_PRESENTED;
+            pev.origin = TDC_ORIGIN_PREVIEW;
+            pev.token = snap->operations[TDC_OP_PREVIEW].token;
+            pev.sequence = snap->operations[TDC_OP_PREVIEW].last_sequence + 1u;
+            pev.observed_at_us = now_us;
+            pev.error = TDC_OK;
+            pev.data.preview.frame_sequence = frame_seq;
+            pev.data.preview.path = preview_path;
+            pev.data.preview.presented_at_us = now_us;
+            (void)tdc_controller_receive(preview->app->controller, &pev);
+        }
     }
 }
 

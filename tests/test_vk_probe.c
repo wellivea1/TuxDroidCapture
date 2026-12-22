@@ -83,8 +83,24 @@ static void verify_gpu_4scalers_and_transforms(TdcVkRenderer *vk)
     uint8_t bot_g = sq_bgra[(108u * 128u + 64u) * 4u + 1u];
     assert(abs((int)top_g - (int)bot_g) > 140);
 
+    /* Dual-output single-submission path: EWA output NV12 + Lanczos-3 preview BGRA. */
+    TdcComposition dual_comp;
+    tdc_composition_defaults(&dual_comp);
+    dual_comp.output_scaler = TDC_SCALER_EWA_LANCZOS_SHARP;
+    dual_comp.preview_scaler = TDC_SCALER_LANCZOS_3;
+    uint8_t dual_nv12[160u * 90u * 3u / 2u];
+    uint8_t dual_prev[96u * 54u * 4u];
+    assert(tdc_vk_renderer_compose_dual(vk, &src, &dual_comp,
+                                        160u, 90u, NULL, 0u,
+                                        dual_nv12, sizeof(dual_nv12),
+                                        96u, 54u, dual_prev, sizeof(dual_prev)));
+    assert(dual_nv12[45u * 160u + 20u] > 180u);
+    assert(dual_nv12[45u * 160u + 140u] < 70u);
+    assert(dual_prev[(27u * 96u + 12u) * 4u + 1u] > 180u);
+    assert(dual_prev[(27u * 96u + 84u) * 4u + 1u] < 70u);
+
     free(src_nv12);
-    puts("Vulkan GPU 4-scaler + rotate/mirror/Fit + NV12 pack: OK");
+    puts("Vulkan GPU 4-scaler + dual-output + rotate/mirror/Fit + NV12 pack: OK");
 }
 
 int main(int argc, char **argv)

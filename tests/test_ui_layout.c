@@ -272,6 +272,12 @@ static GtkMenuButton *find_menu_button_by_label(GtkWidget *root, const char *tex
     return NULL;
 }
 
+static void free_test_preview_pixels(TdcPreviewFrame *frame, void *user_data)
+{
+    (void)frame;
+    free(user_data);
+}
+
 static void on_activate(GtkApplication *gtk_app, gpointer user_data)
 {
     int *rc = user_data;
@@ -495,7 +501,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
         pdesc.payload.cpu.stride = 64u * 4u;
         pdesc.payload.cpu.bytes = 64u * 64u * 4u;
 
-        TdcPreviewFrame *pf = tdc_preview_frame_create(&pdesc, NULL, NULL);
+        TdcPreviewFrame *pf = tdc_preview_frame_create(&pdesc, free_test_preview_pixels, bgra);
         assert(pf != NULL);
         assert(tdc_preview_mailbox_publish(fake.mailbox, pf));
         tdc_preview_frame_unref(pf);
@@ -511,7 +517,6 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
         TdcCommand stop_cmd = { .kind = TDC_CMD_STOP_CAPTURE, .issued_at_us = (uint64_t)g_get_monotonic_time() };
         assert(tdc_ui_dispatch(ui, &stop_cmd) == TDC_OK);
         pump_ms(40);
-        free(bgra);
     }
 
     tdc_ui_app_destroy(ui);

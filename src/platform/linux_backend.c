@@ -73,6 +73,8 @@ struct TdcLinuxBackend {
     uint32_t               poll_tick_count;
     _Atomic bool           mdns_poll_inflight;
     _Atomic bool           devices_poll_inflight;
+    _Atomic bool           preview_wake_queued;
+    uint64_t               last_telemetry_ui_wake_us;
     _Atomic uint64_t       event_seq;
     _Atomic bool           shutting_down;
     _Atomic uint32_t       active_workers;
@@ -148,6 +150,14 @@ static gboolean deliver_event_on_main(gpointer data)
             pthread_mutex_unlock(&b->ops_mu);
         }
 
+        TdcSessionState prev_session = TDC_SESSION_STOPPED;
+        if (b->controller != NULL) {
+            const TdcStateSnapshot *pre_snap = tdc_controller_snapshot(b->controller);
+            if (pre_snap != NULL) {
+                prev_session = pre_snap->session;
+            }
+        }
+
         b->sink(&me->event, b->sink_user_data);
 
         /* Reap failed/stopped capture child immediately if no session op remains active. */
@@ -186,7 +196,26 @@ static gboolean deliver_event_on_main(gpointer data)
         }
 
         if (b->on_state_event != NULL) {
-            b->on_state_event(b->hook_user_data);
+            bool steady_telemetry = false;
+            if (me->event.kind == TDC_EVENT_VIDEO_FRAME_READY
+                || me->event.kind == TDC_EVENT_SESSION_HEARTBEAT
+                || me->event.kind == TDC_EVENT_PCM_RECEIVED) {
+                const TdcStateSnapshot *post_snap =
+                    (b->controller != NULL) ? tdc_controller_snapshot(b->controller) : NULL;
+                if (post_snap != NULL
+                    && prev_session == TDC_SESSION_LIVE
+                    && post_snap->session == TDC_SESSION_LIVE) {
+                    steady_telemetry = true;
+                }
+            }
+            uint64_t now_us = tdc_clock_monotonic_ns() / 1000ULL;
+            if (!steady_telemetry
+                || (now_us - b->last_telemetry_ui_wake_us) >= 250000ULL) {
+                if (steady_telemetry) {
+                    b->last_telemetry_ui_wake_us = now_us;
+                }
+                b->on_state_event(b->hook_user_data);
+            }
         }
     }
     free(me);
@@ -222,6 +251,7 @@ static void emit_event_async(TdcLinuxBackend *b, const TdcEvent *ev)
 static gboolean wake_preview_on_main(gpointer data)
 {
     TdcLinuxBackend *b = (TdcLinuxBackend *)data;
+    atomic_store_explicit(&b->preview_wake_queued, false, memory_order_release);
     if (!atomic_load_explicit(&b->shutting_down, memory_order_acquire)
         && b->on_preview_ready != NULL) {
         b->on_preview_ready(b->hook_user_data);
@@ -233,8 +263,10 @@ static void on_mailbox_wake(void *user_data)
 {
     TdcLinuxBackend *b = (TdcLinuxBackend *)user_data;
     if (b != NULL && b->on_preview_ready != NULL
-        && !atomic_load_explicit(&b->shutting_down, memory_order_acquire)) {
+        && !atomic_load_explicit(&b->shutting_down, memory_order_acquire)
+        && !atomic_exchange_explicit(&b->preview_wake_queued, true, memory_order_acq_rel)) {
         GSource *src = g_idle_source_new();
+        g_source_set_priority(src, G_PRIORITY_HIGH_IDLE + 20);
         g_source_set_callback(src, wake_preview_on_main, b, NULL);
         g_source_attach(src, b->main_ctx);
         g_source_unref(src);
@@ -1615,6 +1647,7 @@ TdcLinuxBackend *tdc_linux_backend_create(const TdcLinuxBackendOpts *opts)
     b->qr_op_slot = -1;
     atomic_init(&b->mdns_poll_inflight, false);
     atomic_init(&b->devices_poll_inflight, false);
+    atomic_init(&b->preview_wake_queued, false);
     atomic_init(&b->event_seq, 0u);
     atomic_init(&b->shutting_down, false);
     atomic_init(&b->active_workers, 0u);

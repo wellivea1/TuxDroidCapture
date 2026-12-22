@@ -88,7 +88,11 @@ TdcVideoDecoder *tdc_video_decoder_create(const TdcDecoderConfig *cfg)
     }
 
     dec->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    dec->ctx->thread_count = 2;
+    dec->ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+    /* Never use FF_THREAD_FRAME: frame-level multithreading buffers 1-2 extra
+     * frames inside libavcodec, adding 33-66 ms of preview latency. */
+    dec->ctx->thread_type = FF_THREAD_SLICE;
+    dec->ctx->thread_count = 1;
 
     if (cfg->allow_vaapi) {
         const char *dev = (cfg->vaapi_device != NULL && cfg->vaapi_device[0] != '\0')
@@ -100,9 +104,11 @@ TdcVideoDecoder *tdc_video_decoder_create(const TdcDecoderConfig *cfg)
             dec->decode_path = TDC_DIAG_DECODE_VAAPI;
             dec->transfer_path = TDC_DIAG_TRANSFER_GPU_READBACK;
         } else {
+            dec->ctx->thread_count = 4;
             dec->fallback_reason = TDC_FALLBACK_UNSUPPORTED;
         }
     } else {
+        dec->ctx->thread_count = 4;
         dec->fallback_reason = TDC_FALLBACK_SOFTWARE;
     }
 
@@ -117,7 +123,9 @@ TdcVideoDecoder *tdc_video_decoder_create(const TdcDecoderConfig *cfg)
                 return NULL;
             }
             dec->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-            dec->ctx->thread_count = 2;
+            dec->ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+            dec->ctx->thread_type = FF_THREAD_SLICE;
+            dec->ctx->thread_count = 4;
             dec->decode_path = TDC_DIAG_DECODE_CPU;
             dec->transfer_path = TDC_DIAG_TRANSFER_CPU;
             dec->fallback_reason = TDC_FALLBACK_DRIVER;
@@ -212,29 +220,46 @@ static bool pack_cpu_frame(TdcVideoDecoder *dec,
     }
 
     if (f->format == AV_PIX_FMT_NV12) {
-        for (uint32_t y = 0u; y < h; ++y) {
-            memcpy(dec->pack_buf + (size_t)y * w,
-                   f->data[0] + (size_t)y * (size_t)f->linesize[0],
-                   w);
+        if ((uint32_t)f->linesize[0] == w) {
+            memcpy(dec->pack_buf, f->data[0], y_size);
+        } else {
+            for (uint32_t y = 0u; y < h; ++y) {
+                memcpy(dec->pack_buf + (size_t)y * w,
+                       f->data[0] + (size_t)y * (size_t)f->linesize[0],
+                       w);
+            }
         }
         uint8_t *dst_uv = dec->pack_buf + y_size;
-        for (size_t y = 0u; y < uv_h; ++y) {
-            memcpy(dst_uv + y * w,
-                   f->data[1] + y * (size_t)f->linesize[1],
-                   w);
+        if ((uint32_t)f->linesize[1] == w) {
+            memcpy(dst_uv, f->data[1], uv_h * (size_t)w);
+        } else {
+            for (size_t y = 0u; y < uv_h; ++y) {
+                memcpy(dst_uv + y * w,
+                       f->data[1] + y * (size_t)f->linesize[1],
+                       w);
+            }
         }
         out->format = TDC_DIAG_VIDEO_NV12;
     } else if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
-        for (uint32_t y = 0u; y < h; ++y) {
-            memcpy(dec->pack_buf + (size_t)y * w,
-                   f->data[0] + (size_t)y * (size_t)f->linesize[0],
-                   w);
+        if ((uint32_t)f->linesize[0] == w) {
+            memcpy(dec->pack_buf, f->data[0], y_size);
+        } else {
+            for (uint32_t y = 0u; y < h; ++y) {
+                memcpy(dec->pack_buf + (size_t)y * w,
+                       f->data[0] + (size_t)y * (size_t)f->linesize[0],
+                       w);
+            }
         }
         uint8_t *dst_u = dec->pack_buf + y_size;
         uint8_t *dst_v = dst_u + uv_w * uv_h;
-        for (size_t y = 0u; y < uv_h; ++y) {
-            memcpy(dst_u + y * uv_w, f->data[1] + y * (size_t)f->linesize[1], uv_w);
-            memcpy(dst_v + y * uv_w, f->data[2] + y * (size_t)f->linesize[2], uv_w);
+        if ((uint32_t)f->linesize[1] == uv_w && (uint32_t)f->linesize[2] == uv_w) {
+            memcpy(dst_u, f->data[1], uv_w * uv_h);
+            memcpy(dst_v, f->data[2], uv_w * uv_h);
+        } else {
+            for (size_t y = 0u; y < uv_h; ++y) {
+                memcpy(dst_u + y * uv_w, f->data[1] + y * (size_t)f->linesize[1], uv_w);
+                memcpy(dst_v + y * uv_w, f->data[2] + y * (size_t)f->linesize[2], uv_w);
+            }
         }
         out->format = TDC_DIAG_VIDEO_I420;
     } else {
