@@ -15,6 +15,10 @@ When TuxDroid Capture is running, it exposes two user-session PipeWire sources:
 
 This works out of the box with PipeWire-capable browsers (Firefox, Chromium/Chrome with PipeWire camera support), OBS Studio, KDE/GNOME camera apps, and modern Electron apps.
 
+### Mixer and monitoring
+
+The [Mixer](MIXER.md) combines supported sources into the existing `tuxdroid.microphone` output. A receiver can request a different channel count or apply its own processing. Choosing a hardware input directly bypasses the mix. Agent observations cover the local PipeWire outputs. Check the receiving application separately for V4L2 video, noise suppression or network delay.
+
 ### Browsers & Flatpak apps
 
 - **Chromium / Chrome:** Ensure the PipeWire camera backend is enabled (`chrome://flags/#enable-webrtc-pipewire-capturer` on older builds; enabled automatically on recent versions).

@@ -3,6 +3,7 @@
 
 #include "tdc/outputs.h"
 #include "audio_ring.h"
+#include "mixer.h"
 #include "slate.h"
 
 #include <pthread.h>
@@ -115,6 +116,7 @@ typedef struct TdcPwMic {
     TdcPwActivityState       act_state;
 
     TdcAudioRing             ring;
+    TdcMixer                 mix;
 
     _Atomic uint64_t         buffers_published;
     _Atomic uint64_t         live_buffers;

@@ -1801,3 +1801,8 @@ void tdc_linux_backend_bind_controller(TdcLinuxBackend *backend,
         backend->controller = controller;
     }
 }
+
+TdcOutputManager *tdc_linux_outputs(TdcLinuxBackend *backend)
+{
+    return backend->outputs;
+}

@@ -62,6 +62,7 @@ static void on_mic_state_changed(void *userdata,
         break;
     }
     case PW_STREAM_STATE_STREAMING: {
+        atomic_store(&mic->mix.restart,true);
         uint32_t id = pw_stream_get_node_id(mic->stream);
         if (id != SPA_ID_INVALID) {
             mic->node_id = id;
@@ -105,9 +106,12 @@ static void on_mic_param_changed(void *userdata, uint32_t id, const struct spa_p
     const uint32_t default_bytes = 1024u * frame_stride;
     const uint32_t max_bytes = 4096u * frame_stride;
 
-    const struct spa_pod *params[1];
+    const struct spa_pod *params[2];
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
+    params[1] = (const struct spa_pod *)spa_pod_builder_add_object(&b,
+        SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
+        SPA_PARAM_META_size, SPA_POD_Int((int32_t)sizeof(struct spa_meta_header)));
     params[0] = (const struct spa_pod *)spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
@@ -120,7 +124,7 @@ static void on_mic_param_changed(void *userdata, uint32_t id, const struct spa_p
         SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_MemFd));
 #pragma GCC diagnostic pop
 
-    pw_stream_update_params(mic->stream, params, 1u);
+    pw_stream_update_params(mic->stream, params, 2u);
     mic_emit_state(mic, TDC_OK);
 }
 
@@ -155,7 +159,12 @@ static void on_mic_process(void *userdata)
 
     int16_t *dst = (int16_t *)buf->datas[0].data;
     uint64_t now_ns = tdc_clock_monotonic_ns();
-    bool live = tdc_audio_ring_pull_rt(&mic->ring, dst, req_frames * channels, now_ns);
+    bool live = tdc_mix_process(mic->mgr, dst, req_frames * channels, now_ns);
+    struct spa_meta_header *meta = spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*meta));
+    if (meta != NULL) {
+        *meta=(struct spa_meta_header){.pts=(int64_t)now_ns,.seq=mic->mix.first_sample};
+    }
+    mic->mix.first_sample+=req_frames;
 
     buf->datas[0].chunk->offset = 0u;
     buf->datas[0].chunk->stride = (int32_t)stride;
@@ -189,6 +198,7 @@ bool tdc_pw_mic_init(struct TdcOutputManager *mgr)
     mic->channels = TDC_PW_MIC_CHANNELS;
     mic->quantum_frames = 480u;
     tdc_audio_ring_init(&mic->ring);
+    tdc_mix_init(&mic->mix);
 
     const char *media_class = mgr->cfg.use_audio_source_virtual_class
                                   ? "Audio/Source/Virtual"

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "session.h"
+#include "video_delay.h"
 #include "audio_pipe.h"
 #include "av_clock.h"
 #include "cpu_renderer.h"
@@ -91,6 +92,7 @@ struct TdcMediaSession {
     uint8_t            *fallback_nv12;
     size_t              fallback_nv12_cap;
     TdcDecodedSlot      work_slot;
+    TdcVideoDelay       delay;
 };
 
 static void session_emit(TdcMediaSession *s,
@@ -788,6 +790,19 @@ static void render_decoded_slot(TdcMediaSession *s,
     uint64_t pub_us = pub_ns / 1000ULL;
     s->last_publish_us = pub_us;
 
+    int offset=s->deps.outputs ? atomic_load(&s->deps.outputs->mic.mix.offset) : 0;
+    uint8_t *secondary = !v4l2_active ? NULL :
+        (v4l2_direct_primary || v4l2_direct_secondary) ? v4l2_mmap_ptr :
+        v4l2_diff_size ? (v4l2_sec_ok ? s->out_nv12 : NULL) : primary_nv12_dst;
+    uint64_t layout=((uint64_t)pw_w<<40) | ((uint64_t)pw_h<<24) |
+        ((uint64_t)pw_fmt<<16) | ((uint64_t)pw_active<<1) | v4l2_active;
+    if (out_ok && !tdc_delay_frame(&s->delay,pub_ns,slot->video_epoch,layout,-offset,
+                                    pw_slot_ptr,pw_bytes,secondary,
+                                    v4l2_diff_size?v4l2_nv12_bytes:primary_nv12_bytes)) {
+        if (v4l2_direct_primary || v4l2_direct_secondary)
+            tdc_v4l2_sink_abort_frame(s->deps.v4l2_sink);
+        out_ok=false;
+    }
     /* 3d. Publish to virtual camera outputs immediately at the exact paced instant! */
     if (out_ok) {
         if (pw_active && pw_slot_ptr != NULL && pw_slot_idx != UINT32_MAX) {
@@ -1083,6 +1098,8 @@ static void *session_thread_main(void *arg)
                     ed.session_started.initial_size.width = hdr.width;
                     ed.session_started.initial_size.height = hdr.height;
                     ed.session_started.video_enabled = true;
+                    if (s->deps.outputs != NULL && !audio_active)
+                        tdc_outputs_set_audio_gate(s->deps.outputs, true, false);
                     ed.session_started.audio_enabled =
                         (s->plan.profile.requested.audio_source == TDC_AUDIO_PHONE_MIC);
                     session_emit(s, TDC_EVENT_SESSION_STARTED, TDC_ORIGIN_SESSION, TDC_OK, &ed);
@@ -1385,6 +1402,7 @@ void tdc_media_session_stop_and_destroy(TdcMediaSession *session)
     }
     clear_decoded_slot(&session->work_slot);
     free(session->work_slot.data);
+    free(session->delay.bytes);
     free(session->out_bgra);
     free(session->out_nv12);
     free(session->fallback_nv12);

@@ -4377,7 +4377,7 @@ TdcPresentation tdc_presentation_from_snapshot(
         && snapshot->microphone.registration == TDC_PW_REG_REGISTERED
         && snapshot->microphone.node_id != TDC_NODE_ID_INVALID;
     presentation.can_mute = snapshot->explicit_start_active
-        && (snapshot->publication.audio_enabled
+        && (snapshot->publication.session_live || snapshot->publication.audio_enabled
             || (snapshot->has_active_plan
                 && snapshot->active_plan.profile.requested.audio_source
                        == TDC_AUDIO_PHONE_MIC));

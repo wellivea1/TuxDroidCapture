@@ -56,11 +56,11 @@ struct TdcUiShell {
 };
 
 static const char *const page_names[TDC_UI_PAGE_COUNT] = {
-    "capture", "devices", "settings", "diagnostics"
+    "capture", "mixer", "devices", "settings", "diagnostics"
 };
 
 static const char *const page_titles[TDC_UI_PAGE_COUNT] = {
-    "Capture", "Devices", "Settings", "Diagnostics"
+    "Capture", "Mixer", "Devices", "Settings", "Diagnostics"
 };
 
 static const char *lookup_label(const char *const *labels,
@@ -1570,9 +1570,9 @@ static const char *operation_message(TdcUiApp *app,
         return "Stopping capture and releasing the source…";
     }
 
-    if (snap->publication.muted && snap->publication.audio_enabled) {
+    if (snap->publication.muted && snap->publication.session_live) {
         *tone = TDC_TONE_WARNING;
-        return "Microphone output is muted. Phone audio capture continues.";
+        return "Mixer output is muted.";
     }
 
     if (pres->profile_invalid) {
@@ -1862,6 +1862,15 @@ void tdc_ui_refresh_all(TdcUiApp *app)
 
         app->syncing = true;
 
+        if (snap->publication.session_live && pres.mic != TDC_MIC_STATUS_FAILED) {
+            if (snap->publication.muted) {
+                pres.mic = TDC_MIC_STATUS_MUTED;
+                pres.mic_tone = TDC_TONE_WARNING;
+            } else if (snap->microphone.activity == TDC_PW_ACTIVITY_STREAMING) {
+                pres.mic = app->mix_flowing ? TDC_MIC_STATUS_LIVE : TDC_MIC_STATUS_SILENCE;
+                pres.mic_tone = app->mix_flowing ? TDC_TONE_SUCCESS : TDC_TONE_NEUTRAL;
+            }
+        }
         tdc_ui_theme_set_scheme(app, snap->config.appearance.color_scheme);
 
         sync_status(&app->adb_status,
@@ -2278,9 +2287,13 @@ static gboolean on_window_key(GtkEventControllerKey *controller,
 
     focus = gtk_window_get_focus(GTK_WINDOW(app->window));
 
+    if (modifiers == GDK_ALT_MASK && visible_page(app)==TDC_UI_PAGE_MIXER
+        && key >= GDK_KEY_1 && key <= GDK_KEY_9) return FALSE;
     if ((modifiers == GDK_CONTROL_MASK || modifiers == GDK_ALT_MASK)
-        && key >= GDK_KEY_1 && key <= GDK_KEY_4) {
-        tdc_ui_show_page(app, (TdcUiPage)(key - GDK_KEY_1));
+        && key >= GDK_KEY_1 && key <= GDK_KEY_5) {
+        static const TdcUiPage keys[]={TDC_UI_PAGE_CAPTURE,TDC_UI_PAGE_DEVICES,
+            TDC_UI_PAGE_SETTINGS,TDC_UI_PAGE_DIAGNOSTICS,TDC_UI_PAGE_MIXER};
+        tdc_ui_show_page(app, keys[key-GDK_KEY_1]);
         return TRUE;
     }
 
@@ -2617,6 +2630,9 @@ static void build_pages(TdcUiApp *app)
     app->diagnostics_page = tdc_ui_diagnostics_page_create(app);
 
     shell->pages[TDC_UI_PAGE_CAPTURE] = app->capture_page;
+    app->mixer_page=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
+    gtk_box_append(GTK_BOX(app->mixer_page), gtk_label_new("Mixer unavailable. Check PipeWire and Python GTK support."));
+    shell->pages[TDC_UI_PAGE_MIXER]=app->mixer_page;
     shell->pages[TDC_UI_PAGE_DEVICES] = app->devices_page;
     shell->pages[TDC_UI_PAGE_SETTINGS] = app->settings_page;
     shell->pages[TDC_UI_PAGE_DIAGNOSTICS] = app->diagnostics_page;

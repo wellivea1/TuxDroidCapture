@@ -46,6 +46,11 @@ typedef struct TdcPwAudioRxStats {
 /* Target may be a numeric node ID string (e.g. "42") or node.name (e.g. "tuxdroid.camera"). */
 TdcPwReceiver *tdc_pw_receiver_start_video(const char *target_object);
 TdcPwReceiver *tdc_pw_receiver_start_audio(const char *target_object);
+typedef void (*TdcPcmSink)(void *,const int16_t *,uint32_t,uint64_t);
+TdcPwReceiver *tdc_rx_open(bool video, const char *serial, TdcPcmSink sink, void *target);
+int tdc_rx_read(TdcPwReceiver *rx, int64_t *header, uint8_t *dst, size_t capacity);
+uint32_t tdc_rx_node(TdcPwReceiver *rx);
+void tdc_rx_arm(TdcPwReceiver *rx, bool enable);
 void           tdc_pw_receiver_stop(TdcPwReceiver *rx);
 
 bool tdc_pw_receiver_video_stats(TdcPwReceiver *rx, TdcPwVideoRxStats *out_stats);

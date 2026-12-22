@@ -7,6 +7,7 @@ URL:            https://github.com/wellivea1/TuxDroidCapture
 Source0:        %{name}-%{version}.tar.xz
 
 BuildRequires:  gcc
+BuildRequires:  python3-devel
 BuildRequires:  meson >= 1.0
 BuildRequires:  ninja
 BuildRequires:  pkgconfig
@@ -28,6 +29,10 @@ BuildRequires:  shaderc
 
 Requires:       android-tools
 Requires:       pipewire
+Requires:       pipewire-tools
+Requires:       python3-gobject-cairo
+Requires:       python3-pycairo
+Requires:       typelib-1_0-Gtk-4_0
 
 %description
 TuxDroid Capture streams Android phone camera, screen, and microphone capture
@@ -47,6 +52,7 @@ Audio/Source nodes, with optional v4l2loopback compatibility output.
 %files
 %license LICENSE THIRD_PARTY_NOTICES.md
 %{_bindir}/tuxdroid-capture
+%{_bindir}/tdcctl
 %{_datadir}/tuxdroid-capture/
 %{_datadir}/applications/io.github.wellivea1.TuxDroidCapture.desktop
 %{_datadir}/metainfo/io.github.wellivea1.TuxDroidCapture.metainfo.xml

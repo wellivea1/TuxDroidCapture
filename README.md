@@ -12,6 +12,8 @@
 <p align="center">
   <a href="docs/QUICKSTART.md"><strong>Get started</strong></a>
   ·
+  <a href="docs/MIXER.md">Mixer &amp; sync</a>
+  ·
   <a href="docs/CONTROLS.md">Controls &amp; shortcuts</a>
   ·
   <a href="docs/COMPATIBILITY.md">PipeWire &amp; V4L2</a>
@@ -51,7 +53,7 @@ Point your phone's rear camera at a desk project. Switch to the front camera for
 |---|---|---|
 | A face, a room, or an overhead shot | **Camera** *(rear, front, or specific lens)* | **TuxDroid Camera** |
 | What's happening on your phone | **Screen** | **TuxDroid Camera** |
-| Your voice in 48 kHz stereo | **Phone microphone** | **TuxDroid Microphone** |
+| Voice and optional USB piano in 48 kHz stereo | **Mixer** | **TuxDroid Microphone** |
 
 > [!TIP]
 > Checking your framing or audio before joining a call? Click **Test input** in the bottom **Outputs** bar to verify **TuxDroid Camera** and **TuxDroid Microphone** locally inside the app.
@@ -95,11 +97,25 @@ Switch between four scaling filters on the fly:
 
 </details>
 
+## Mix audio and sync it to the picture
+
+Press **Ctrl+5** to open **Mixer**. Start with the phone microphone, add a supported Roland USB piano or laptop mic, and save the balance as a scene. Select **TuxDroid Microphone** in the receiving app to hear the combined mix.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/app-mixer-dark.png">
+    <img src="docs/images/app-mixer-light.png" alt="Mixer with a custom voice and piano scene, individual gains, output limiter and A/V sync controls" width="980">
+  </picture>
+</p>
+
+Switch scenes with **Alt+1–9** while Mixer is open. Delay an early signal in **A/V sync**, or adjust one input independently. The [mixer guide](docs/MIXER.md) covers scenes, the `tdcctl` command and optional agent monitoring.
+
 ## Stay in control
 
 - **Mute** gates **TuxDroid Microphone** to digital silence immediately.
 - **Stop** clears the preview and replaces **TuxDroid Camera** with a neutral stopped slate.
-- **Private & local:** No account, telemetry, or background recording; wireless pairing codes are never saved to disk or logs.
+- **Agent access starts off.** TuxDroid remembers permissions across restarts. The session timer is optional and starts unchecked. Authorized audio and images may reach a hosted model. Use **Mixer → Agent access → Revoke all** to clear grants.
+- **Wireless pairing codes** stay out of logs and saved settings.
 
 > [!IMPORTANT]
 > Hiding the preview saves screen space while capture continues. Use **Stop** whenever you finish sharing.
@@ -108,7 +124,8 @@ Switch between four scaling filters on the fly:
 
 | Shortcut | Action |
 |---|---|
-| <kbd>Ctrl</kbd>+<kbd>M</kbd> | Toggle microphone mute |
+| <kbd>Ctrl</kbd>+<kbd>5</kbd> | Open Mixer |
+| <kbd>Ctrl</kbd>+<kbd>M</kbd> | Mute or restore the mixed output |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> | Show or hide the preview |
 | <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | Stop or restart active capture |
 | <kbd>F5</kbd> | Refresh connected &amp; nearby devices |
@@ -121,7 +138,7 @@ Switch between four scaling filters on the fly:
 
 | Shortcut | Action |
 |---|---|
-| <kbd>Ctrl</kbd>+<kbd>1</kbd>–<kbd>4</kbd> or <kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>4</kbd> | Switch pages (**Capture**, **Devices**, **Settings**, **Diagnostics**) |
+| <kbd>Ctrl</kbd>+<kbd>1</kbd>–<kbd>4</kbd> or <kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>4</kbd> | Open Capture, Devices, Settings or Diagnostics. In Mixer, **Alt+1–9** recalls scenes. |
 | <kbd>Alt</kbd>+<kbd>D</kbd> / <kbd>Alt</kbd>+<kbd>V</kbd> / <kbd>Alt</kbd>+<kbd>A</kbd> | Jump to **Device**, **Video**, or **Audio** controls |
 | <kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | Zoom preview in, zoom out, or reset to `100%` |
 | <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Pan zoomed preview |
@@ -135,6 +152,7 @@ Switch between four scaling filters on the fly:
 | I want to… | Read |
 |---|---|
 | Set up my phone over USB or Wireless QR | [Quickstart guide](docs/QUICKSTART.md) |
+| Mix inputs, save scenes, sync audio and set agent permissions | [Mixer and monitoring](docs/MIXER.md) |
 | Fine-tune zoom, scaling, audio, and shortcuts | [Controls &amp; shortcuts](docs/CONTROLS.md) |
 | Use PipeWire, Flatpak portals, or legacy V4L2 apps (`v4l2loopback`) | [Compatibility guide](docs/COMPATIBILITY.md) |
 | Fix a missing device, audio issue, or check **Diagnostics** | [Troubleshooting](docs/TROUBLESHOOTING.md) |

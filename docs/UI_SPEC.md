@@ -9,7 +9,7 @@
 | Specification version | 1.0 |
 | Reference implementation | WinDroid Capture 0.3.0-dev.3 |
 | Target platform | GNU/Linux, Wayland and X11 |
-| Application framework | C17, GTK4, GLib/GIO |
+| Application framework | C17, GTK4, GLib/GIO, embedded CPython with PyGObject for Mixer |
 | Media integration | PipeWire, optional v4l2loopback |
 | Rendering | Vulkan, OpenGL/EGL, DMA-BUF, VA-API |
 | Android integration | ADB, managed scrcpy capture client, Camera2 |
@@ -30,7 +30,7 @@ The proposed dimensions, timeouts, performance budgets and Linux-specific implem
 
 TuxDroid Capture should immediately feel familiar to a WinDroid Capture user.
 
-The four-page workspace, compact controls, large black preview, restrained blue selection, independently scrollable source inspector and persistent capture action remain recognizable.
+The five-page workspace, compact controls, large black preview, restrained blue selection, independently scrollable source inspector and persistent capture action remain recognizable.
 
 The most substantial improvements concern connection, information hierarchy, audio, output verification and consistency between live settings.
 
@@ -358,7 +358,7 @@ Remember the last useful window size and maximized state. Allow the window manag
 +-------------------------------------------------------------------------------+
 | TuxDroid Capture                                                  _   []   X  |
 +-------------------------------------------------------------------------------+
-| Capture | Devices | Settings | Diagnostics |  ADB  Capture  Camera  Mic       |
+| Capture  Mixer  Devices  Settings  Diagnostics   ADB  Capture  Camera  Mic    |
 +-------------------------------------------------------------------------------+
 |                                                                               |
 |                                                                               |
@@ -393,12 +393,15 @@ Only the central page changes when navigating.
 | Status area inset | 12 |
 | Bottom rule | 1 |
 
-The four tabs remain in this order.
+The five tabs appear in this order.
 
 1. Capture
-2. Devices
-3. Settings
-4. Diagnostics
+2. [Mixer](MIXER.md)
+3. Devices
+4. Settings
+5. Diagnostics
+
+The original four pages retain their Ctrl shortcuts. Mixer uses Ctrl+5. It has a scene toolbar, a list of input channels and a separate column for output gain, limiting and A/V sync. The Agent access menu controls remembered permissions and the optional session timer.
 
 The selected tab uses the blue accent background and white text.
 
@@ -583,10 +586,13 @@ Responsive decisions must also consider actual font measurements and translated 
 
 | Shortcut | Action |
 |---|---|
-| `Alt+1` | Capture |
-| `Alt+2` | Devices |
-| `Alt+3` | Settings |
-| `Alt+4` | Diagnostics |
+| `Ctrl+1` | Capture |
+| `Ctrl+2` | Devices |
+| `Ctrl+3` | Settings |
+| `Ctrl+4` | Diagnostics |
+| `Ctrl+5` | Mixer |
+| `Alt+1` through `Alt+9` | Recall a scene while Mixer is visible |
+| `Ctrl+S` | Save the active mixer scene |
 | `Ctrl+Page Up` / `Ctrl+Page Down` | Previous or next main page |
 | `F6` / `Shift+F6` | Cycle major interface regions |
 | `Alt+D` | Focus the Capture device selector |
@@ -851,7 +857,7 @@ Do not suggest restarting ADB as a routine USB troubleshooting action.
 
 Discovery begins after the device manager initializes.
 
-It remains active across all four pages.
+It remains active across all five pages.
 
 ### Discovery providers
 
@@ -1392,8 +1398,8 @@ It should require minimal interaction once a device profile is established.
 +--------------------------------------------------------------------------------------+
 | TuxDroid Capture                                                        _   []   X  |
 +--------------------------------------------------------------------------------------+
-| Capture | Devices | Settings | Diagnostics | o ADB Connected    o Capture Live        |
-|                                           | o Camera Available o Mic Forwarding      |
+| Capture  Mixer  Devices  Settings  Diagnostics | ADB Connected · Capture Live        |
+|                                                | Camera Available · Mic Forwarding   |
 +--------------------------------------------------------------------------------------+
 |                                                                                      |
 | Device [ Pixel 10 Pro XL · USB · Authorized v ]  Video source [ Phone camera v ] [R] |
@@ -2350,8 +2356,8 @@ Devices provides complete connection management without making it a mandatory in
 
 ```text
 +----------------------------------------------------------------------------------+
-| Capture | Devices | Settings | Diagnostics | o ADB Connected   o Capture Stopped |
-|                                           | o Camera Available  o Mic Off       |
+| Capture  Mixer  Devices  Settings  Diagnostics | ADB Connected · Capture Stopped |
+|                                                | Camera Available · Mic Off      |
 +----------------------------------------------------------------------------------+
 |                                                                                  |
 | Connected devices                                     [ USB setup ] [ Refresh ]  |
@@ -2963,8 +2969,8 @@ Diagnostics should answer the following questions without requiring users to int
 
 ```text
 +-----------------------------------------------------------------------------------+
-| Capture | Devices | Settings | Diagnostics | o ADB Connected    o Capture Live    |
-|                                           | o Camera Available  o Mic Forwarding |
+| Capture  Mixer  Devices  Settings  Diagnostics | ADB Connected · Capture Live     |
+|                                                | Camera Available · Mic Forwarding|
 +-----------------------------------------------------------------------------------+
 |                                                                                   |
 | Observed capture stages                                             [ Refresh ]   |
@@ -4472,7 +4478,7 @@ The following behaviors are release blockers.
 
 ## Final design summary
 
-TuxDroid Capture retains the original application's compact four-page desktop workspace while making its most frequent tasks substantially simpler.
+TuxDroid Capture retains the original application's compact five-page desktop workspace while making its most frequent tasks substantially simpler.
 
 The normal workflow becomes:
 

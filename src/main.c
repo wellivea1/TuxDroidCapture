@@ -13,6 +13,9 @@
 #include <string.h>
 #include <unistd.h>
 
+void tdc_agent_start(TdcUiApp *, TdcLinuxBackend *);
+void tdc_agent_stop(void);
+
 typedef struct TdcAppBootstrap {
     TdcLinuxBackend *backend;
     TdcController   *controller;
@@ -135,6 +138,7 @@ static void on_gtk_activate(GtkApplication *gtk_app, gpointer user_data)
         return;
     }
 
+    tdc_agent_start(boot->ui,boot->backend);
     /* Non-intrusive startup inventory: load config, check ADB, refresh USB & wireless discovery.
      * Never initiates capture automatically (INV-01). */
     TdcCommand startup_cmds[4] = {
@@ -154,6 +158,7 @@ static void on_gtk_shutdown(GtkApplication *gtk_app, gpointer user_data)
     TdcAppBootstrap *boot = (TdcAppBootstrap *)user_data;
 
     if (boot->ui != NULL) {
+        tdc_agent_stop();
         TdcUiApp *ui = boot->ui;
         boot->ui = NULL;
         tdc_ui_app_destroy(ui);

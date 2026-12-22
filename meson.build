@@ -129,6 +129,7 @@ if pipewire_dep.found()
     'src/output/v4l2_probe.c',
     'src/output/v4l2_sink.c',
     'src/output/pw_mic.c',
+    'src/output/mixer.c',
     'src/output/pw_camera.c',
     'src/output/pw_context.c',
     include_directories: [
@@ -231,9 +232,36 @@ if gtk4_dep.found() and have_ffmpeg and pipewire_dep.found() and avahi_dep.found
     link_with: [tdc_core_lib, tdc_output_lib, tdc_render_lib, tdc_platform_lib],
   )
 
+  agent_dir = get_option('prefix') / get_option('datadir') / 'tuxdroid-capture' / 'agent'
+  pysoname = run_command(python3_prog, '-c',
+    'import sysconfig; print(sysconfig.get_config_var("INSTSONAME"))',
+    check: true).stdout().strip()
+  subdir('src/agent')
+  agent_flags = [
+    '-DTDC_AGENT_DIR="' + agent_dir + '"',
+    '-DTDC_BUILD_AGENT_DIR="' + meson.current_build_dir() / 'src/agent' + '"',
+  ]
+  agent_inc = [inc, include_directories('src/platform', 'src/ui', 'src/media',
+    'src/output', 'src/render', 'src/receiver_test')]
+  if get_option('tests')
+    agent_fixture = executable('test_agent',
+      'tests/test_agent.c', 'src/agent/host.c',
+      export_dynamic: true,
+      link_args: ['-l:' + pysoname],
+      c_args: agent_flags + ['-DAGENT_TEST="' + meson.current_source_dir() / 'tests/agent_e2e.py' + '"'],
+      include_directories: agent_inc,
+      dependencies: [gtk4_dep, glib_dep, gio_dep, pipewire_dep, threads_dep, m_dep],
+      link_with: [tdc_receiver_lib, tdc_output_lib, tdc_platform_lib,
+        tdc_audio_ring_lib, tdc_render_lib, tdc_protocol_lib])
+    test('mixer-dsp', agent_fixture)
+    test('agent-signals', python3_prog, args: files('tests/test_agent_signals.py'))
+  endif
   tuxdroid_capture_exe = executable('tuxdroid-capture',
-    'src/main.c',
-    include_directories: [inc, include_directories('src/platform'), include_directories('src/ui')],
+    'src/main.c', 'src/agent/host.c',
+    export_dynamic: true,
+    link_args: ['-l:' + pysoname],
+    c_args: agent_flags,
+    include_directories: agent_inc,
     dependencies: [
       gtk4_dep, glib_dep, gio_dep, cairo_dep, pangocairo_dep,
       pipewire_dep, avcodec_dep, avutil_dep, swresample_dep,

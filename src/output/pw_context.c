@@ -183,6 +183,7 @@ void tdc_outputs_set_audio_gate(TdcOutputManager *mgr,
     if (mgr == NULL) {
         return;
     }
+    if (!session_live) atomic_fetch_add(&mgr->mic.mix.fence,1);
     tdc_audio_ring_set_gate(&mgr->mic.ring, session_live, audio_enabled);
 }
 
@@ -191,6 +192,7 @@ void tdc_outputs_set_muted(TdcOutputManager *mgr, bool muted)
     if (mgr == NULL) {
         return;
     }
+    if (muted) atomic_fetch_add(&mgr->mic.mix.fence,1);
     tdc_audio_ring_set_muted(&mgr->mic.ring, muted);
 }
 

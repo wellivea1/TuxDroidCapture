@@ -8,6 +8,7 @@ Developer instructions for compiling **TuxDroid Capture** from source on GNU/Lin
 
 | Category | Packages / versions |
 |---|---|
+| Mixer | Shared CPython 3 runtime, PyGObject for GTK4, Pycairo with the GI Cairo bridge, PipeWire tools including `pw-dump`. On openSUSE install `python3-devel python3-gobject-cairo python3-pycairo pipewire-tools`. See [Mixer setup](MIXER.md). |
 | Toolchain | `gcc` (C17), `meson >= 1.0`, `ninja`, `pkg-config`, `python3` |
 | UI & graphics | `gtk4 >= 4.16`, `glib-2.0 >= 2.74`, `gio-2.0 >= 2.74`, `cairo`, `pangocairo` |
 | Media & GPU | `libpipewire-0.3 >= 1.0`, `libavcodec`, `libavutil`, `libswresample`, `vulkan`, `egl`, `glesv2`, `shaderc` (`glslc`) |
@@ -50,18 +51,29 @@ Key feature toggles defined in [`meson_options.txt`](../meson_options.txt):
 
 ## Running the test suite
 
+Build the managed client and server in step 2 first. The `linux-backend-controller-live` test checks that the executable can find both helpers from a different working directory. A desktop-only Meson build leaves them out.
+
+The full suite uses a working PipeWire session and a display for the GTK tests. For the isolated agent test, install Xvfb, WirePlumber, PipeWire tools and `dbus-run-session`.
+
 ```bash
 # C unit, shader, PipeWire, and UI layout tests
 meson test -C build/meson --print-errorlogs
 
 # Python timing & telemetry verification
 python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+# Test the GTK mixer and MCP adapter in three isolated app sessions
+./scripts/test-agent-monitor.sh build/meson
 ```
 
 > [!NOTE]
 > `ui-layout-geometry` requires a display (`DISPLAY` or `WAYLAND_DISPLAY`, or headless `Xvfb`) and skips automatically (`77`) in headless environments without a display server.
 
 ---
+
+## Mixer installation
+
+For a source run, Meson copies the Python modules into `build/meson/src/agent/`. After changing a module, rebuild and restart the app. The command line entry point is `build/meson/src/agent/scene.py`. A packaged install places `tdcctl` in the binary directory and the Python modules under `share/tuxdroid-capture/agent/`. Register the matching adapter using the [agent setup instructions](MIXER.md#connect-astra).
 
 ## Packaging & technical docs
 

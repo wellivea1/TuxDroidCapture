@@ -6,7 +6,7 @@
 | **Repository** | `TuxDroidCapture` (separate GNU/Linux-native repository) |
 | **Predecessor / Reference** | `wellivea1/WinDroidCapture` (`v0.3.0-dev.3`) |
 | **Target OS / Display** | GNU/Linux (x86_64 & aarch64), Wayland primary + X11 fallback |
-| **Core Stack** | C17, Meson + Ninja, GTK 4.16+, GLib/GIO/GDBus, PipeWire (`libpipewire-0.3`), FFmpeg (`libavcodec`/`libavformat`/`libavutil`/`libswresample`), Vulkan / OpenGL-EGL + VA-API, Avahi (`avahi-client`), managed `scrcpy` exporter + owned Android server extension |
+| **Core Stack** | C17, embedded CPython and PyGObject for Mixer, Meson + Ninja, GTK 4.16+, GLib/GIO/GDBus, PipeWire (`libpipewire-0.3`), FFmpeg (`libavcodec`/`libavformat`/`libavutil`/`libswresample`), Vulkan / OpenGL-EGL + VA-API, Avahi (`avahi-client`), managed `scrcpy` exporter + owned Android server extension |
 | **Virtual Outputs** | Primary: **PipeWire** (`Video/Source` + `Audio/Source`, unprivileged userspace, MemFd baseline + optional DMA-BUF) · Optional compatibility: **`v4l2loopback`** |
 | **UI/UX Specification** | [docs/UI_SPEC.md](docs/UI_SPEC.md) (authored by GPT-6.3-Astra `xhigh`) |
 | **Implementation Split** | [IMPLEMENTATION_SPLIT.md](IMPLEMENTATION_SPLIT.md) (aptitude-based Agent A / Agent B ownership & frozen header contracts) |
@@ -30,7 +30,7 @@
 - No desktop-capture fallback, X11 child-window embedding, or OBS/PulseAudio loopback-cable hacks.
 - No silent `sudo`, `pkexec`, `modprobe`, or `adb kill-server` invocation.
 - No automatic capture on app launch or device plug-in.
-- No account, telemetry, cloud relay, or automatic media recording.
+- Capture requires no account. The optional agent adapter can pass authorized samples to a hosted model through its client. See [Agent access](docs/MIXER.md#agent-access).
 
 ---
 
@@ -96,16 +96,21 @@ flowchart TB
         GPU["Single GPU Submission Owner Thread (CPU Ref -> Vulkan -> EGL)"]
         MBX["Latest-Frame Preview Mailbox (Immutable Refcounted TdcPreviewFrame)"]
         AUD["Audio Ingest Thread (Swr + Drift Comp + Pre-Mute Peak Meter)"]
-        RING["Lock-Free spa_ringbuffer"]
+        RING["Phone PCM ring"]
+        EXT["Verified PipeWire input rings"]
+        MIX["Native mixer and limiter"]
+        DELAY["Video delay queue"]
         PWCTL["PipeWire Control Thread (Registration, Format/Modifier Negotiation, Reconnect)"]
         PWRT["PipeWire RT Thread (Video/Source + Audio/Source Final Mute/Validity Gate)"]
         V4L["Optional V4L2 Worker (/dev/videoN, Non-Blocking Latest-Frame)"]
 
         READ -- "Video Packets" --> DEC --> PACE --> GPU
         GPU -- "Preview Scaler" --> MBX --> CTRL
-        GPU -- "Output Scaler (MemFd / Synced DMA-BUF)" --> PWRT
-        GPU -. "Optional Readback" .-> V4L
-        READ -- "Raw PCM" --> AUD --> RING --> PWRT
+        GPU -- "Composed output" --> DELAY --> PWRT
+        DELAY -. "Optional output" .-> V4L
+        READ -- "Raw PCM" --> AUD --> RING --> MIX --> PWRT
+        EXT --> MIX
+        CTRL -- "Scene settings" --> MIX
         AUD -- "20-30 Hz Atomic Peak" --> CTRL
         DEV <--> CTRL
         PWCTL <--> CTRL
@@ -115,6 +120,9 @@ flowchart TB
     SINK -- "AF_UNIX socketpair (SOCK_CLOEXEC -> dup2)" --> READ
     PWRT --> RECV["Receiving Apps (Discord, Firefox, Chromium, OBS, Local Receiver Test)"]
     V4L -. "V4L2-Only Apps" .-> RECV
+    PWRT --> OBS["Independent local receiver"]
+    OBS -. "Authorized samples" .-> AGENT["MCP adapter"]
+    AGENT -. "D-Bus requests" .-> CTRL
 ```
 
 **Why this two-process split + single GPU owner?**
@@ -224,13 +232,20 @@ Upstream `scrcpy`'s `app/src/cli.c` disables both video and audio streams when `
 - **Direction & properties:** `PW_DIRECTION_OUTPUT` with:
   - `node.name = "tuxdroid.microphone"`, `node.description = "TuxDroid Microphone"`
   - `media.type = "Audio"`, `media.role = "Communication"`, `media.class = "Audio/Source"`, `node.virtual = "true"` (verified against WirePlumber & `pipewire-pulse`; `Audio/Source/Virtual` tested as alternative during Phase 2 feasibility—publish one node only, never alter system default source).
-- **Final-boundary mute & privacy gate (fixing 120 ms tail leak):**
-  - Audio ingest thread resamples/downmixes to negotiated 48 kHz PCM (`S16_LE`/`F32_LE`), updates the **pre-mute** atomic dBFS peak meter (`20·log10(max(|x|, ε))` + `has_pcm` flag), and pushes into a lock-free `spa_ringbuffer` (~120 ms capacity).
-  - **Inside the PipeWire RT `on_process` callback immediately before publication:** atomically checks `(session_live && audio_enabled && !muted && pcm_fresh)`. When muted or invalid, **drains/discards** queued ring samples (so old speech never replays upon unmute) and writes digital silence (`0`), honoring `pw_buffer.requested`, actual buffer capacity, and dynamic graph quantum sizes while separating genuine underruns from intentional silence.
+- **Per-input mixing.** The Android audio pipeline feeds a stereo PCM ring. Two additional rings accept verified local sources. The real-time callback in `src/output/mixer.c` reads a consistent control snapshot, checks each source independently, applies delays and gain, sums in floating point, limits the peak and publishes stereo S16_LE. Phone mic availability does not gate the other channels.
+- **Mute and Stop.** The final publication check blocks output after Stop or master mute. A generation change flushes pending samples and invalidates delay history. No Python runs in the real-time callback.
 
-### 6.3 Optional `v4l2loopback` Compatibility Sink (`src/output/v4l2_sink.c`)
-- Explicitly disabled by default; runs on its own low-priority latest-frame worker thread so V4L2 stalls/failures never affect PipeWire or preview.
+### 6.3 Camera delay and V4L2 compatibility
+
+`src/media/video_delay.h` buffers composed output on the render thread, before publication to PipeWire or V4L2. The framing preview retains its own timing. The queue drops history on format, epoch or delay changes. A 256 MiB limit bounds memory use, with frame repetition possible at high resolutions.
+
 - Validates `device_caps`, re-validates the device after `open(O_WRONLY | O_NONBLOCK)`, checks actual returned `VIDIOC_S_FMT` dimensions/format/stride/`sizeimage`, tests `exclusive_caps=1` enumeration before/after opening producer, publishes neutral slate frames on Stop, and treats suggested `video_nr` in the copyable `modprobe` command as advisory.
+
+### 6.4 Mixer control and optional observation
+
+`src/agent/host.c` embeds CPython and connects the GTK Mixer page to native controls. The session bus service `io.github.wellivea1.TuxDroidCapture.Mixer` exposes scene commands, observation requests and one-time media retrieval. `tdcctl` uses the scene interface. The separate stdio MCP adapter runs only when launched by its host.
+
+`src/receiver_test/pw_receiver.c` verifies negotiated outputs independently of the preview. `capture.py` checks link identity, observes a common interval and reports timing discontinuities. `signals.py` compares audio transients with visible changes. The controller validates permissions and the active session and mix revision before returning a sealed file descriptor. Corrections require a separate grant and fresh measurements. See the [mixer guide](docs/MIXER.md) for the permission lifecycle, timing limits and private-graph tests.
 
 ---
 

@@ -458,6 +458,20 @@ popover menubutton > button {
     background-color: var(--td-surface);
 }
 
+/* Breeze paints the hovered value on the row. Keep its inset inside
+ * that row so the highlight reaches the button's left border. */
+.td-root dropdown > button,
+popover dropdown > button {
+    padding-left: 0;
+}
+
+.td-root dropdown > button > box > stack > row,
+.td-root dropdown > button > box > stack > label,
+popover dropdown > button > box > stack > row,
+popover dropdown > button > box > stack > label {
+    padding-left: 8px;
+}
+
 .td-root dropdown > button:hover,
 .td-root menubutton > button:hover,
 popover dropdown > button:hover,

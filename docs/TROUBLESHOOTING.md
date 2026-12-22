@@ -47,18 +47,32 @@ Most connection or device issues can be diagnosed directly inside the app using 
 
 ## Audio is silent or choppy
 
-- Confirm **Capture → Audio → Source** is set to **Phone microphone** (not **Off**).
+- For phone audio, choose **Capture → Audio → Source → Phone microphone** and restart capture if requested. A phone channel can be present in Mixer while Android audio capture is off.
+- Select **TuxDroid Microphone** in the receiving app. Mixer meters can idle when nothing is listening.
+- Open **Mixer** with **Ctrl+5**. Unmute the relevant inputs. If a reconnected device still shows **Waiting for input**, use **Refresh routes**. Test a USB piano with played notes. An internal metronome may be audible in the room but absent from the USB stream.
 - Check that **Mute** (<kbd>Ctrl</kbd>+<kbd>M</kbd>) is unchecked in the **Outputs** bar.
 - Use **Outputs → Test input** to verify **TuxDroid Microphone** receives live audio levels locally.
 - In **Settings**, try switching pacing between **Smooth** and **Minimum latency** if your wireless connection has jitter.
 
 ---
 
+## Audio and video are out of sync
+
+If the sound comes first, delay **Audio**. If motion comes first, delay **Video**. When just one input is early, use its **… → Input delay**. Check the result in the receiving app because the framing preview precedes the video delay. For automatic checks, try three or more separated claps in a still, well-lit frame. A small blinking LED can be hard to detect.
+
+## The agent cannot see or hear the stream
+
+1. Confirm that the adapter path belongs to the running build with `codex mcp get tuxdroid`. Try **test_transport** in a fresh agent session.
+2. Ask the agent to call **connect**. Start capture and open **Mixer → Agent access**. Confirm the relevant grants are enabled and the optional session timer has not expired.
+3. Check master mute and the scene's inputs. Switching scenes clears isolated input grants. If Discord uses a different route, the agent can only verify the local TuxDroid outputs.
+
+See [Mixer and agent monitoring](MIXER.md) for access, measurement limits and examples.
+
 ## Reading Diagnostics & resetting config
 
 - Open the **Diagnostics** tab (`Ctrl+4`) to inspect the live pipeline stages, renderer backend (Vulkan, OpenGL/EGL, or CPU), frame timings, and recent event log.
 - You can copy diagnostic logs directly from the **Diagnostics** page—pairing codes and wireless secrets are automatically redacted.
-- User settings are stored at `~/.config/tuxdroid-capture/config.toml`.
+- The default configuration directory is `~/.config/tuxdroid-capture/`. General settings use `config.toml`, scenes use `scenes.json`, and permissions use `agent-access.json`. Use **Revoke all** to clear permissions independently of the general configuration.
 
 ---
 

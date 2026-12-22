@@ -346,7 +346,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
 
     /* UI-G03 + UI-G05 + UI-G09 + UI-G10 across all 4 pages at 1120x720 and 800x540 */
     static const char *const names[TDC_UI_PAGE_COUNT] = {
-        "capture", "devices", "settings", "diagnostics"
+        "capture", "mixer", "devices", "settings", "diagnostics"
     };
     for (int p = 0; p < TDC_UI_PAGE_COUNT; ++p) {
         tdc_ui_show_page(ui, (TdcUiPage)p);

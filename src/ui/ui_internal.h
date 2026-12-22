@@ -22,6 +22,7 @@ typedef struct TdcUiShell TdcUiShell;
 
 typedef enum TdcUiPage {
     TDC_UI_PAGE_CAPTURE = 0,
+    TDC_UI_PAGE_MIXER,
     TDC_UI_PAGE_DEVICES,
     TDC_UI_PAGE_SETTINGS,
     TDC_UI_PAGE_DIAGNOSTICS,
@@ -77,6 +78,8 @@ struct TdcUiApp {
 
     GtkWidget *output_strip;
     GtkWidget *action_band;
+    GtkWidget *mixer_page;
+    bool mix_flowing;
     GtkLabel *operation_label;
     GtkButton *details_button;
     GtkButton *primary_button;

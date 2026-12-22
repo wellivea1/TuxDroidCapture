@@ -49,14 +49,20 @@ Make sure your phone and Linux PC are on the same local network, then open the *
 
 1. Switch to the **Capture** tab (`Ctrl+1`).
 2. Choose **Camera** (to use your phone's lenses) or **Screen** (to share your phone's display).
-3. Under **Source settings**, optionally pick a specific lens/profile or set **Audio → Phone microphone** to also publish your phone's microphone.
+3. To use the phone mic, set **Source settings → Audio → Source** to **Phone microphone** before starting. Enabling a mixer channel alone cannot start Android audio capture.
 4. Click **Start Capture**.
 
 ---
 
-## 3. Select TuxDroid in your Linux apps
+## 3. Set your audio mix
 
-Your phone now appears directly in standard Linux device pickers:
+Open **Mixer** (`Ctrl+5`). The initial **Default** scene contains the phone microphone. For phone audio alone, leave it selected.
+
+To include a supported USB piano, choose **New scene**, keep **Copy current mix** checked and give the scene a name. Select **Add input → Roland Digital Piano** and click **Unmute** on that channel. Set the gain and press **Ctrl+S** to save. The [mixer guide](MIXER.md) explains A/V delay and scene shortcuts.
+
+## 4. Select TuxDroid in your Linux apps
+
+Select the virtual microphone to hear all the mixer channels. Selecting the piano or a physical microphone directly bypasses mixer gain, mute and delay.
 
 | App | Camera selection | Microphone selection |
 |---|---|---|

@@ -2,6 +2,7 @@
 #define TDC_LINUX_BACKEND_H
 
 #include "tdc/backend.h"
+#include "tdc/outputs.h"
 
 #include <glib.h>
 #include <stdbool.h>
@@ -41,6 +42,7 @@ TdcLinuxBackend *tdc_linux_backend_create(const TdcLinuxBackendOpts *opts);
 void             tdc_linux_backend_destroy(TdcLinuxBackend *backend);
 
 /* Upcast to TdcBackend interface for tdc_controller_create(). */
+TdcOutputManager *tdc_linux_outputs(TdcLinuxBackend *backend);
 TdcBackend *tdc_linux_backend_as_backend(TdcLinuxBackend *backend);
 
 /* Optional read-only controller snapshot binding (main-context only) so

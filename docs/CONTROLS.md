@@ -17,6 +17,20 @@ TuxDroid Capture separates **live adjustments** (which apply immediately without
 
 ---
 
+## Mixer controls
+
+Open **Mixer** with **Ctrl+5**. The scene selector recalls a saved mix, **New scene** copies the current settings or starts empty, and **…** beside it provides rename, duplicate, revert and delete. A dot marks unsaved changes.
+
+| Control | Effect |
+|---|---|
+| Input **Mute** and **Gain** | Adjust one source in the mix. Newly added inputs start muted. |
+| Input **… → Input delay** | Add up to 500 ms to a single channel. |
+| **Output → Mute all** | Silence the full mix. Recalling a scene preserves master mute. |
+| **A/V sync → Delay** | Delay audio or video by up to 2,000 ms. Reset preserves input delays. |
+| **Agent access → Session limit** | Check to enable a shared 1–60 minute timer. Uncheck for no time limit. |
+
+See [Mixer and agent monitoring](MIXER.md) for the command line, routing, sync calibration and access controls.
+
 ## Scaling filters & pacing
 
 Configure defaults in **Settings** (`Ctrl+3`) or tune preview and output scaling independently:
@@ -39,7 +53,7 @@ Configure defaults in **Settings** (`Ctrl+3`) or tune preview and output scaling
 
 - **Stopping capture** immediately replaces **TuxDroid Camera** with a neutral stopped slate, clears the preview, and switches **TuxDroid Microphone** to silence.
 - **Muting the microphone** silences the virtual audio stream immediately without cutting off video.
-- **No cloud, telemetry, or recording:** Everything stays local between your phone and your Linux desktop.
+- **[Agent monitoring](MIXER.md)** starts off. Granted permissions persist across sessions. Authorized samples may reach a hosted model through the adapter. **Revoke all** clears saved grants.
 
 ---
 
@@ -49,7 +63,10 @@ Configure defaults in **Settings** (`Ctrl+3`) or tune preview and output scaling
 
 | Shortcut | Action |
 |---|---|
-| <kbd>Ctrl</kbd>+<kbd>1</kbd> … <kbd>4</kbd> *(or <kbd>Alt</kbd>+<kbd>1</kbd> … <kbd>4</kbd>)* | Switch between **Capture**, **Devices**, **Settings**, and **Diagnostics** |
+| <kbd>Ctrl</kbd>+<kbd>1</kbd> … <kbd>4</kbd> *(or <kbd>Alt</kbd>+<kbd>1</kbd> … <kbd>4</kbd>)* | Switch between **Capture**, **Devices**, **Settings**, and **Diagnostics**. Use Ctrl for these pages while Mixer is open. |
+| <kbd>Ctrl</kbd>+<kbd>5</kbd> | Open **Mixer** |
+| <kbd>Alt</kbd>+<kbd>1</kbd> … <kbd>9</kbd> | Recall a scene in Mixer |
+| <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save the current scene in Mixer |
 | <kbd>Ctrl</kbd>+<kbd>M</kbd> | Toggle **TuxDroid Microphone** mute |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> | Show or hide the output preview |
 | <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | Stop or restart an active capture session |

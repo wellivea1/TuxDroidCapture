@@ -2,11 +2,11 @@
 
 **Status:** Authoritative implementation and visual verification template  
 **Synthesized from:**
-- Headless GTK 4.24.2 `Xvfb` baseline screenshots & widget allocation tree dump (KDE Plasma Breeze Dark `/home/anthony/.config/gtk-4.0/` environment)
+- Headless GTK 4.24.2 `Xvfb` baseline screenshots & widget allocation tree dump (KDE Plasma Breeze Dark `~/.config/gtk-4.0/` environment)
 - Concurrent GPT-6.3-Astra (`xhigh`) audits `astra_ui_audit_1` (Shell, Theme, Capture, Preview, Device Chooser) and `astra_ui_audit_2` (Devices, Settings, Diagnostics, Receiver Dialog, QR)
 - Original UX contract in [docs/UI_SPEC.md](UI_SPEC.md)
 
-**Preservation Boundary:** All changes remain strictly inside `data/style.css`, `src/main.c`, `src/ui/*`, `meson.build`, and `tests/*`. All 15 frozen C17 headers in `include/tdc/*.h` and invariants `INV-01`–`INV-20` remain untouched.
+**Implementation scope** includes the native shell in `src/ui/`, the Mixer page in `src/agent/mixer.py` and shared styles in `data/style.css`. The public C headers remain in `include/tdc/`.
 
 ---
 
@@ -62,7 +62,7 @@
 
 ```text
 +---------------------------------------------------------------------------------+
-| Capture | Devices | Settings | Diagnostics    ● ADB  ● Capture  ● Camera  ● Mic |  <- 44px (56px compact)
+| Capture  Mixer  Devices  Settings  Diagnostics  ● ADB ● Capture ● Camera ● Mic  |  <- 44px (56px compact)
 +---------------------------------------------------------------------------------+
 |                                                                                 |
 |                              ACTIVE PAGE                                        |  <- vexpand=TRUE (fills 100%)
@@ -138,6 +138,12 @@ Outputs   ● Camera Available  TuxDroid Camera [Copy]    ● Mic Available  Tux
   - Closed button displays `Pixel 9 Pro · USB · Authorized` naturally inline (left-aligned, ellipsized cleanly, zero 500 px blank gap!).
   - Popover: single `10px` padding, transparent internal `viewport`, borderless `.td-device-row` hover rows, hidden empty `connected` box, dynamic max height `min(460, floor(0.68 * window_height)) - chrome`, borderless `.td-device-action` footer button.
 
+### Mixer page (`src/agent/mixer.py`, `src/agent/monitor.py`)
+
+The scene toolbar stays above a scrollable two-column grid. The input column occupies three fifths of the grid. Output and A/V sync share the remaining two fifths. Form popovers use a single surface. The scene picker retains an inset list with a highlighted active row.
+
+The **Session limit** checkbox controls the minutes field. With no limit the field is disabled. Show the active countdown or “No time limit” when permissions are granted. The action band offers an immediate stop during monitoring. See [Agent access](MIXER.md#agent-access) for persistence and revocation.
+
 ### 4.2 Devices Page (`src/ui/devices_page.c`, `qr_gen.c`)
 - **P0 Fix:** Fix `wireless_qr_opened` signal connection (remove `G_CONNECT_SWAPPED`, lookup `Wireless *` from `root` object data, run before `qr_start()`).
 - **Responsive 2-column / Stacked layout:**
@@ -179,7 +185,7 @@ Every iteration is checked against BOTH rendered PNG screenshots (inspected visu
 |---|---|
 | **UI-G01** | Zero GTK criticals, zero GTK allocation/measure warnings, zero CSS parsing errors. |
 | **UI-G02** | Clean-state startup window size is `1120×720`. |
-| **UI-G03** | Top-level window measures `min_width <= 800` and `min_height <= 540` across ALL 4 pages (`Capture`, `Devices`, `Settings`, `Diagnostics`). |
+| **UI-G03** | Top-level window measures `min_width <= 800` and `min_height <= 540` across all five pages (`Capture`, `Mixer`, `Devices`, `Settings`, `Diagnostics`). |
 | **UI-G04** | `GtkStack` has `hhomogeneous == FALSE` and `vhomogeneous == FALSE`; only `page_stack` expands vertically among direct shell children. |
 | **UI-G05** | `output_strip` height `<= 76px` (standard) and visible ONLY on `Capture` page. |
 | **UI-G06** | `Capture` preview occupies `>= 58%` of workspace width and `>= 85%` of workspace height when visible; inspector allocated `288–360px` (`~328px` at `1120×720`). |
