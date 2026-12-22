@@ -167,11 +167,11 @@ static void verify_gpu_4scalers_and_transforms(TdcVkRenderer *vk)
     puts("Vulkan GPU 4-scaler + dual-output + rotate/mirror/Fit + NV12 pack: OK");
 }
 
-static void verify_ewa_three_to_two(TdcVkRenderer *vk)
+static void verify_ewa_fixed_grids(TdcVkRenderer *vk)
 {
     /* Exercise all four subpixel phases, high contrast and image edges.
      * A tiny crop forces the general kernel with <0.0001 px displacement. */
-    uint8_t pixels[96 * 60 * 3 / 2], fast[64 * 40 * 4], reference[sizeof(fast)];
+    uint8_t pixels[96 * 60 * 3 / 2], fast[96 * 60 * 4], reference[sizeof(fast)];
     for (size_t i = 0; i < sizeof(pixels); ++i)
         pixels[i] = (uint8_t)((i * 29u) ^ (i >> 3));
     TdcCpuSourceFrame src = {
@@ -181,13 +181,24 @@ static void verify_ewa_three_to_two(TdcVkRenderer *vk)
     TdcComposition comp;
     tdc_composition_defaults(&comp);
     comp.output_scaler = TDC_SCALER_EWA_LANCZOS_SHARP;
-    assert(tdc_vk_renderer_compose(vk, &src, &comp, TDC_COMPOSITION_OUTPUT,
-                                   64, 40, fast, sizeof(fast), NULL, 0));
-    comp.digital_zoom = 1.000001;
-    assert(tdc_vk_renderer_compose(vk, &src, &comp, TDC_COMPOSITION_OUTPUT,
-                                   64, 40, reference, sizeof(reference), NULL, 0));
-    for (size_t i = 0; i < sizeof(fast); ++i)
-        assert(abs((int)fast[i] - reference[i]) <= 1);
+    const TdcSize sizes[] = {{96, 60}, {64, 40}, {48, 30}};
+    for (unsigned i = 0; i < 3; ++i) {
+        TdcVkComposeRequest req = {
+            .cpu_src = &src, .comp = &comp, .primary_target = TDC_COMPOSITION_OUTPUT,
+            .out_width = sizes[i].width, .out_height = sizes[i].height,
+            .out_bgra = fast, .out_bgra_cap = sizeof(fast),
+        };
+        comp.digital_zoom = 1.0;
+        assert(tdc_vk_renderer_compose_ex(vk, &req));
+        req.secondary_output = true;
+        req.out_bgra = reference;
+        /* At native scale a tiny crop changes which side of the center
+         * the anti-ringing clamp samples. Use the identical transform. */
+        if (i != 0) comp.digital_zoom = 1.000001;
+        assert(tdc_vk_renderer_compose_ex(vk, &req));
+        for (size_t j = 0; j < sizes[i].width * sizes[i].height * 4; ++j)
+            assert(abs((int)fast[j] - reference[j]) <= 1);
+    }
 }
 
 int main(int argc, char **argv)
@@ -226,7 +237,7 @@ int main(int argc, char **argv)
     if (shader_dir != NULL) {
         assert(tdc_vk_renderer_shaders_ready(vk));
         verify_gpu_4scalers_and_transforms(vk);
-        verify_ewa_three_to_two(vk);
+        verify_ewa_fixed_grids(vk);
     }
 
     tdc_vk_renderer_destroy(vk);

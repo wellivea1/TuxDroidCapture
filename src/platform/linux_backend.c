@@ -181,6 +181,13 @@ static gboolean deliver_event_on_main(gpointer data)
             const TdcStateSnapshot *applied = tdc_controller_snapshot(b->controller);
             if (applied != NULL && !applied->dependencies.applying) {
                 b->deps_cfg = applied->config.dependencies;
+                if (me->event.kind == TDC_EVENT_CONFIG_LOADED) {
+                    const TdcVideoConfig *v = &applied->config.video;
+                    tdc_outputs_prefer_camera_format(b->outputs, (TdcPreferredOutputFormat){
+                        .width = v->preferred_width, .height = v->preferred_height,
+                        .fps = v->preferred_fps,
+                    });
+                }
             }
         }
 
@@ -1443,6 +1450,9 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
                                ? plan->start_options.preferred_output.fps
                                : 30u;
 
+        tdc_outputs_prefer_camera_format(b->outputs, (TdcPreferredOutputFormat){
+            .width = out_w, .height = out_h, .fps = out_fps,
+        });
         if (plan->start_options.v4l2_enabled) {
             TdcV4l2Report vrep;
             b->v4l2_sink = open_v4l2_sink_auto(plan->start_options.v4l2_device,
@@ -1708,6 +1718,7 @@ static void linux_invalidate_session_sync(TdcBackend *backend,
                                           TdcVideoContentState next_video_state)
 {
     TdcLinuxBackend *b = as_linux(backend);
+    tdc_media_session_revoke_video(b->session);
     if (new_preview_vis_gen != TDC_GENERATION_NONE) {
         b->preview_vis_gen = new_preview_vis_gen;
     }

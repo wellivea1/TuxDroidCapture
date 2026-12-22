@@ -47,10 +47,12 @@ Most connection or device issues can be diagnosed directly inside the app using 
 
 ## Video stutters
 
-- In **Settings**, use **Smooth** pacing. It estimates the frame interval from the source timestamps and buffers recurring transport, decode and rendering delays. It adapts to bursty Wi-Fi and lets isolated stalls age out without holding the buffer at the worst observed delay. **Minimum latency** never waits, so every irregularity in the connection is visible.
+- In **Settings**, use **Smooth** pacing. It estimates the frame interval from the source timestamps and buffers recurring transport, decode and rendering delays. It adapts to bursty Wi-Fi and lets isolated stalls age out without holding the buffer at the worst observed delay.
+- **Minimum latency** publishes each ready picture immediately when the scene has no video delay. USB and Wi-Fi arrival gaps can still reach the receiver. If the scene already delays video for A/V sync, TuxDroid uses that time to absorb jitter. The local preview stays immediate. Audio-only delays do not activate the video queue.
 - Check that the app is an optimized build. Build folders created before December 2026 are not. See [Building](BUILDING.md).
-- Check the camera rate, preferred output rate and receiving app separately. A 60 fps camera can feed a 30 fps stream. A camera delivering 59.5 fps on a 60 Hz display also causes a repeated refresh about every two seconds, even when every source picture reaches the virtual camera.
+- Check the camera rate, preferred output rate and receiving app separately. TuxDroid offers the preferred size and rate to new PipeWire connections. A receiver can choose a different format, and an active receiver keeps its negotiated format until it disconnects. A 60 fps camera can feed a 30 fps stream. A camera delivering 59.5 fps on a 60 Hz display also causes a repeated refresh about every two seconds, even when every source picture reaches the virtual camera.
 - If a V4L2 consumer keeps all its buffers busy, TuxDroid retries at publication and skips that output picture if necessary. The preview and PipeWire continue running.
+
 ### Measuring a hitch
 
 Turn on **Diagnostics → Timing trace** and choose a fresh folder, or start the app with `TDC_TIMING_TRACE=<folder>`. Connect a receiver and let capture run for at least 20 seconds. Traces contain numeric timestamps, frame IDs and counters. They contain no pictures or sound.
@@ -71,7 +73,7 @@ Add `--preview TRACE/preview.csv` for display timings and charts when the previe
 | `output_interval`, `output_repeats`, `output_skipped_frames` | Spacing and picture continuity at successful output handoffs. Changes to the sync setting and memory limits at large resolutions can also change picture continuity. |
 | `preview_interval` | Intervals between confirmed display presentations. |
 
-The handoff timestamp is recorded when at least one virtual output accepts the picture. A receiving app can buffer, repeat or discard frames afterward. Phone encoding, USB transit before packet arrival and the receiving app’s display delay are outside the host latency measurements.
+The handoff timestamp is recorded when at least one virtual output accepts the picture. With scene video delay enabled, rows can arrive later because the trace follows each picture through delivery. Stopping capture or changing the output format discards pending pictures. A receiving app can buffer, repeat or discard frames afterward. Phone encoding, USB transit before packet arrival and the receiving app’s display delay are outside the host latency measurements.
 
 ---
 

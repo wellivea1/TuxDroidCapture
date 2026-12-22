@@ -36,6 +36,11 @@ bool tdc_cpu_compose_bgra(const TdcCpuSourceFrame *src,
                           uint8_t *out_bgra,
                           size_t out_cap);
 
+/* Lossless pass-through for unchanged limited-range 4:2:0 CPU pictures.
+ * Returns false when scaling, rotation or another conversion is needed. */
+bool tdc_cpu_copy_native_nv12(const TdcCpuSourceFrame *src, const TdcComposition *comp,
+                              uint32_t width, uint32_t height, uint8_t *dst, size_t capacity);
+
 /* Composes src into tight BGRA, NV12, or I420 (BT.709) using a caller scratch BGRA buffer
  * (if out_fmt != TDC_SLATE_FMT_BGRA, scratch_bgra must hold out_width * out_height * 4 bytes). */
 bool tdc_cpu_compose_output(const TdcCpuSourceFrame *src,

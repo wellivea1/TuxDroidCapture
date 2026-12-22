@@ -101,6 +101,14 @@ int main(void)
     assert(cam_reg == TDC_PW_REG_REGISTERED && cam_id != TDC_NODE_ID_INVALID);
     assert(mic_reg == TDC_PW_REG_REGISTERED && mic_id != TDC_NODE_ID_INVALID);
 
+    /* Saved settings arrive after node registration. */
+    tdc_outputs_prefer_camera_format(mgr, (TdcPreferredOutputFormat){
+        .width = 1920u, .height = 1080u, .fps = 60u,
+    });
+
+    pw_thread_loop_lock(mgr->loop);
+    assert(!mgr->camera.preference_pending && mgr->cfg.preferred_video.fps == 60);
+    pw_thread_loop_unlock(mgr->loop);
     /* 3. Connect independent PipeWire local video receiver to tuxdroid.camera (by node.name). */
     TdcPwReceiver *vrx = tdc_pw_receiver_start_video(TDC_PW_CAMERA_NODE_NAME);
     assert(vrx != NULL);
@@ -130,7 +138,13 @@ int main(void)
     TdcSlateFormat neg_fmt = TDC_SLATE_FMT_BGRA;
     assert(tdc_outputs_get_camera_format(mgr, &neg_w, &neg_h, &neg_fmt, &neg_fn, &neg_fd));
     assert(neg_w == vstats.width && neg_h == vstats.height && neg_fmt == TDC_SLATE_FMT_NV12);
-    assert(neg_fn == 30u && neg_fd == 1u);
+    /* Receiver preferences still take precedence. A subsequent change
+     * must leave the live negotiation intact until the consumer stops. */
+    assert(neg_fn == vstats.fps_num && neg_fd == vstats.fps_den);
+    tdc_outputs_prefer_camera_format(mgr, cfg.preferred_video);
+    pw_thread_loop_lock(mgr->loop);
+    assert(mgr->camera.preference_pending);
+    pw_thread_loop_unlock(mgr->loop);
 
     /* 4. Transition to Live synthetic frame with valid (session_gen=1, video_epoch=1). */
     size_t nv12_size = tdc_slate_buffer_size(vstats.width, vstats.height, TDC_SLATE_FMT_NV12);

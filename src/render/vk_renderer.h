@@ -141,6 +141,8 @@ typedef struct TdcVkComposeRequest {
     size_t                   prev_bgra_cap;
     TdcVkDmaBufPreview      *prev_dmabuf_out;
     bool                     prev_same_as_output;
+    /* Independent image sizes when V4L2 differs from negotiated PipeWire. */
+    bool                     secondary_output;
 } TdcVkComposeRequest;
 
 bool tdc_vk_renderer_can_import_dmabuf(const TdcVkRenderer *vk);

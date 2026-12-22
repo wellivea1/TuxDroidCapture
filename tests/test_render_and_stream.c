@@ -65,6 +65,21 @@ static void test_cpu_renderer_with_composition(void)
     /* Top vs bottom inside rotated image shows bright/dark split along Y axis. */
     assert(sq_nv12[8u * 64u + 32u] != sq_nv12[56u * 64u + 32u]);
 
+    /* Untransformed native YUV never needs an RGB round trip. */
+    uint8_t native[64u * 32u * 3u / 2u];
+    assert(!tdc_cpu_copy_native_nv12(&src, &comp, sw, sh, native, sizeof(native)));
+    tdc_composition_defaults(&comp);
+    assert(tdc_cpu_copy_native_nv12(&src, &comp, sw, sh, native, sizeof(native)));
+    assert(memcmp(native, src_nv12, src_sz) == 0);
+    assert(!tdc_cpu_copy_native_nv12(&src, &comp, sw, sh, native, sizeof(native) - 1));
+    src.format = TDC_DIAG_VIDEO_I420;
+    memset(src_nv12 + sw * sh, 40, sw * sh / 4);
+    memset(src_nv12 + sw * sh * 5 / 4, 220, sw * sh / 4);
+    assert(tdc_cpu_copy_native_nv12(&src, &comp, sw, sh, native, sizeof(native)));
+    for (size_t i = sw * sh; i < src_sz; i += 2)
+        assert(native[i] == 40 && native[i + 1] == 220);
+    comp.digital_zoom = 1.25;
+    assert(!tdc_cpu_copy_native_nv12(&src, &comp, sw, sh, native, sizeof(native)));
     free(src_nv12);
 }
 

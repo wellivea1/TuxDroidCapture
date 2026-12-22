@@ -67,6 +67,9 @@ void tdc_media_session_set_timing(TdcMediaSession *session, struct TdcTimingCsv 
 void tdc_media_session_set_composition(TdcMediaSession *session,
                                        const TdcComposition *comp);
 
+/* Fence both immediate and delayed handoffs before replacing the live gate. */
+void tdc_media_session_revoke_video(TdcMediaSession *session);
+
 /* Live preview visibility update (stops composing preview frames when hidden;
  * NEVER pauses PipeWire camera or microphone outputs). */
 void tdc_media_session_set_preview_visibility(TdcMediaSession *session,

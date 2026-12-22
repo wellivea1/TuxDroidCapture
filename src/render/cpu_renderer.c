@@ -10,89 +10,21 @@ static inline uint8_t clamp_u8(int v)
     return (uint8_t)v;
 }
 
-static inline void sample_yuv_nearest(const TdcCpuSourceFrame *src,
-                                      double u,
-                                      double v,
-                                      uint8_t *out_y,
-                                      uint8_t *out_u,
-                                      uint8_t *out_v)
+/* Rotation by a quarter turn exchanges the sampling axes. Each source
+ * coordinate still depends on only one output coordinate, so compute
+ * the two sample indices and weight once per column or row. */
+typedef struct {
+    uint32_t lo, hi;
+    double weight;
+} AxisSample;
+
+static inline AxisSample axis_sample(double uv, uint32_t size, bool nearest)
 {
-    uint32_t w = src->width;
-    uint32_t h = src->height;
-    int sx = (int)floor(u * (double)w);
-    int sy = (int)floor(v * (double)h);
-    if (sx < 0) sx = 0;
-    if (sx >= (int)w) sx = (int)w - 1;
-    if (sy < 0) sy = 0;
-    if (sy >= (int)h) sy = (int)h - 1;
-
-    size_t y_size = (size_t)w * (size_t)h;
-    *out_y = src->data[(size_t)sy * w + (size_t)sx];
-
-    uint32_t cx = (uint32_t)sx / 2u;
-    uint32_t cy = (uint32_t)sy / 2u;
-    uint32_t cw = (w + 1u) / 2u;
-    uint32_t ch = (h + 1u) / 2u;
-
-    if (src->format == TDC_DIAG_VIDEO_NV12) {
-        size_t off = y_size + (size_t)cy * w + (size_t)cx * 2u;
-        *out_u = src->data[off];
-        *out_v = src->data[off + 1u];
-    } else {
-        size_t u_off = y_size + (size_t)cy * cw + cx;
-        size_t v_off = y_size + (size_t)cw * ch + (size_t)cy * cw + cx;
-        *out_u = src->data[u_off];
-        *out_v = src->data[v_off];
-    }
-}
-
-static inline void sample_yuv_bilinear(const TdcCpuSourceFrame *src,
-                                       double u,
-                                       double v,
-                                       uint8_t *out_y,
-                                       uint8_t *out_u,
-                                       uint8_t *out_v)
-{
-    uint32_t w = src->width;
-    uint32_t h = src->height;
-    double fx = u * (double)w - 0.5;
-    double fy = v * (double)h - 0.5;
-    if (fx < 0.0) fx = 0.0;
-    if (fy < 0.0) fy = 0.0;
-    if (fx > (double)(w - 1u)) fx = (double)(w - 1u);
-    if (fy > (double)(h - 1u)) fy = (double)(h - 1u);
-
-    uint32_t x0 = (uint32_t)fx;
-    uint32_t y0 = (uint32_t)fy;
-    uint32_t x1 = (x0 + 1u < w) ? (x0 + 1u) : x0;
-    uint32_t y1 = (y0 + 1u < h) ? (y0 + 1u) : y0;
-    double tx = fx - (double)x0;
-    double ty = fy - (double)y0;
-
-    double y00 = (double)src->data[(size_t)y0 * w + x0];
-    double y10 = (double)src->data[(size_t)y0 * w + x1];
-    double y01 = (double)src->data[(size_t)y1 * w + x0];
-    double y11 = (double)src->data[(size_t)y1 * w + x1];
-    double ym = (y00 * (1.0 - tx) + y10 * tx) * (1.0 - ty)
-              + (y01 * (1.0 - tx) + y11 * tx) * ty;
-    *out_y = clamp_u8((int)llround(ym));
-
-    /* Chroma sampled at corresponding half-res coordinate. */
-    uint32_t cw = (w + 1u) / 2u;
-    uint32_t ch = (h + 1u) / 2u;
-    uint32_t cx = (x0 / 2u < cw) ? (x0 / 2u) : (cw - 1u);
-    uint32_t cy = (y0 / 2u < ch) ? (y0 / 2u) : (ch - 1u);
-    size_t y_size = (size_t)w * (size_t)h;
-    if (src->format == TDC_DIAG_VIDEO_NV12) {
-        size_t off = y_size + (size_t)cy * w + (size_t)cx * 2u;
-        *out_u = src->data[off];
-        *out_v = src->data[off + 1u];
-    } else {
-        size_t u_off = y_size + (size_t)cy * cw + cx;
-        size_t v_off = y_size + (size_t)cw * ch + (size_t)cy * cw + cx;
-        *out_u = src->data[u_off];
-        *out_v = src->data[v_off];
-    }
+    double pos = uv * size - (nearest ? 0.0 : 0.5);
+    if (pos < 0) pos = 0;
+    if (pos > size - 1) pos = size - 1;
+    uint32_t lo = (uint32_t)pos;
+    return (AxisSample){lo, lo + 1 < size ? lo + 1 : lo, pos - lo};
 }
 
 /* Maps oriented+mirrored normalized source point (ou, ov) back to unrotated raw sensor (su, sv). */
@@ -196,20 +128,19 @@ bool tdc_cpu_compose_bgra(const TdcCpuSourceFrame *src,
         use_nearest = (ssel.effective == TDC_SCALER_NEAREST);
     }
 
-    /* Pre-fill opaque black background for letterbox/pillarbox margins. */
-    for (size_t i = 0u; i < needed; i += 4u) {
-        out_bgra[i + 0u] = 0u;
-        out_bgra[i + 1u] = 0u;
-        out_bgra[i + 2u] = 0u;
-        out_bgra[i + 3u] = 255u;
-    }
-
     uint32_t dx0 = (uint32_t)floor(rects.destination.x * (double)out_width);
     uint32_t dy0 = (uint32_t)floor(rects.destination.y * (double)out_height);
     uint32_t dx1 = (uint32_t)ceil((rects.destination.x + rects.destination.width) * (double)out_width);
     uint32_t dy1 = (uint32_t)ceil((rects.destination.y + rects.destination.height) * (double)out_height);
     if (dx1 > out_width) dx1 = out_width;
     if (dy1 > out_height) dy1 = out_height;
+    if (dx0 || dy0 || dx1 < out_width || dy1 < out_height) {
+        /* Only letterboxing needs a black background. */
+        for (size_t i = 0; i < needed; i += 4) {
+            out_bgra[i] = out_bgra[i + 1] = out_bgra[i + 2] = 0;
+            out_bgra[i + 3] = 255;
+        }
+    }
     if (dx1 <= dx0 || dy1 <= dy0) {
         return true;
     }
@@ -217,28 +148,90 @@ bool tdc_cpu_compose_bgra(const TdcCpuSourceFrame *src,
     double inv_dw = 1.0 / (double)(dx1 - dx0);
     double inv_dh = 1.0 / (double)(dy1 - dy0);
 
-    for (uint32_t dy = dy0; dy < dy1; ++dy) {
-        double v_norm = ((double)(dy - dy0) + 0.5) * inv_dh;
-        double ov = rects.source.y + v_norm * rects.source.height;
-        uint8_t *row = out_bgra + (size_t)dy * out_width * 4u;
+    bool swap = rects.rotation == TDC_ROTATION_90 || rects.rotation == TDC_ROTATION_270;
+    uint32_t w = src->width, h = src->height;
+    bool native = rects.rotation == TDC_ROTATION_0 && !rects.mirror
+                  && w == out_width && h == out_height
+                  && rects.source.width == 1.0 && rects.source.height == 1.0;
+    uint32_t cw = (w + 1u) / 2u;
+    const uint8_t *u = src->data + (size_t)w * h;
+    bool nv12 = src->format == TDC_DIAG_VIDEO_NV12;
+    const uint8_t *v = u + (nv12 ? 1 : (size_t)cw * ((h + 1u) / 2u));
+    unsigned chroma_step = nv12 ? 2 : 1;
 
-        for (uint32_t dx = dx0; dx < dx1; ++dx) {
-            double u_norm = ((double)(dx - dx0) + 0.5) * inv_dw;
-            double ou = rects.source.x + u_norm * rects.source.width;
-
-            double su = 0.0, sv = 0.0;
-            unorient_uv(ou, ov, rects.rotation, rects.mirror, &su, &sv);
-
-            uint8_t yv = 16u, uv = 128u, vv = 128u;
-            if (use_nearest) {
-                sample_yuv_nearest(src, su, sv, &yv, &uv, &vv);
-            } else {
-                sample_yuv_bilinear(src, su, sv, &yv, &uv, &vv);
+    /* Bound scratch storage even for large canvases. */
+    enum { TILE = 512 };
+    AxisSample columns[TILE];
+    for (uint32_t left = dx0; left < dx1; left += TILE) {
+        uint32_t count = dx1 - left < TILE ? dx1 - left : TILE;
+        for (uint32_t i = 0; i < count; ++i) {
+            double norm = ((double)(left + i - dx0) + 0.5) * inv_dw;
+            double ou = rects.source.x + norm * rects.source.width;
+            double su, sv;
+            unorient_uv(ou, 0, rects.rotation, rects.mirror, &su, &sv);
+            columns[i] = axis_sample(swap ? sv : su, swap ? h : w, use_nearest);
+        }
+        for (uint32_t dy = dy0; dy < dy1; ++dy) {
+            double norm = ((double)(dy - dy0) + 0.5) * inv_dh;
+            double ov = rects.source.y + norm * rects.source.height;
+            double su, sv;
+            unorient_uv(0, ov, rects.rotation, rects.mirror, &su, &sv);
+            AxisSample row = axis_sample(swap ? su : sv, swap ? w : h, use_nearest);
+            uint8_t *dst = out_bgra + ((size_t)dy * out_width + left) * 4;
+            if (native) {
+                /* Unit-scale luma is exact. Retain the reference chroma
+                 * coordinates even at floating-point rounding boundaries. */
+                const uint8_t *luma = src->data + (size_t)dy * w + left;
+                size_t base = (size_t)(row.lo / 2) * cw * chroma_step;
+                for (uint32_t i = 0; i < count; ++i) {
+                    size_t c = base + (columns[i].lo / 2) * chroma_step;
+                    yuv709_to_bgra(luma[i], u[c], v[c], dst + i * 4);
+                }
+                continue;
             }
-            yuv709_to_bgra(yv, uv, vv, row + (size_t)dx * 4u);
+            for (uint32_t i = 0; i < count; ++i) {
+                AxisSample x = swap ? row : columns[i];
+                AxisSample y = swap ? columns[i] : row;
+                const uint8_t *top = src->data + (size_t)y.lo * w;
+                uint8_t luma = top[x.lo];
+                if (!use_nearest) {
+                    const uint8_t *bottom = src->data + (size_t)y.hi * w;
+                    double a = top[x.lo] * (1 - x.weight) + top[x.hi] * x.weight;
+                    double b = bottom[x.lo] * (1 - x.weight) + bottom[x.hi] * x.weight;
+                    luma = (uint8_t)(a * (1 - y.weight) + b * y.weight + 0.5);
+                }
+                size_t c = ((size_t)(y.lo / 2) * cw + x.lo / 2) * chroma_step;
+                yuv709_to_bgra(luma, u[c], v[c], dst + i * 4);
+            }
         }
     }
 
+    return true;
+}
+
+bool tdc_cpu_copy_native_nv12(const TdcCpuSourceFrame *src, const TdcComposition *comp,
+                              uint32_t width, uint32_t height, uint8_t *dst, size_t capacity)
+{
+    size_t size = tdc_slate_buffer_size(width, height, TDC_SLATE_FMT_NV12);
+    if (!src || !src->data || !dst || !size || capacity < size || src->size < size
+        || width != src->width || height != src->height || !comp
+        || comp->transform.rotation != TDC_ROTATION_0 || comp->transform.mirror
+        || comp->digital_zoom != 1.0 || tdc_composition_validate(comp) != TDC_OK)
+        return false;
+    if (src->format == TDC_DIAG_VIDEO_NV12) {
+        memcpy(dst, src->data, size);
+        return true;
+    }
+    if (src->format != TDC_DIAG_VIDEO_I420)
+        return false;
+    size_t y = (size_t)width * height;
+    memcpy(dst, src->data, y);
+    const uint8_t *u = src->data + y;
+    const uint8_t *v = u + y / 4;
+    for (size_t i = 0; i < y / 4; ++i) {
+        dst[y + 2 * i] = u[i];
+        dst[y + 2 * i + 1] = v[i];
+    }
     return true;
 }
 

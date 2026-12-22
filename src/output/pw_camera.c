@@ -117,6 +117,8 @@ static void on_camera_timer(void *userdata, uint64_t expirations)
     }
 }
 
+static void apply_preference(TdcPwCamera *cam);
+
 static void on_camera_state_changed(void *userdata,
                                     enum pw_stream_state old_state,
                                     enum pw_stream_state state,
@@ -161,6 +163,7 @@ static void on_camera_state_changed(void *userdata,
         }
         cam->act_state = TDC_PW_ACTIVITY_IDLE;
         camera_update_timer(cam, false);
+        apply_preference(cam);
         break;
     }
     case PW_STREAM_STATE_STREAMING: {
@@ -522,6 +525,36 @@ static uint32_t build_camera_enum_formats(struct spa_pod_builder *b,
 #pragma GCC diagnostic pop
     }
     return n;
+}
+
+/* The camera node is registered before settings load. Reorder the offers
+ * for the next negotiation without tearing down a running consumer. */
+static void apply_preference(TdcPwCamera *cam)
+{
+    if (!cam->preference_pending || !cam->stream || cam->reg_state != TDC_PW_REG_REGISTERED
+        || cam->act_state != TDC_PW_ACTIVITY_IDLE)
+        return;
+    uint8_t buffer[4096];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    const struct spa_pod *params[8];
+    uint32_t n = build_camera_enum_formats(&b, cam->mgr->cfg.preferred_video, params, 8u);
+    cam->preference_pending = false;
+    if (pw_stream_update_params(cam->stream, params, n) < 0)
+        cam->preference_pending = true;
+}
+
+void tdc_outputs_prefer_camera_format(TdcOutputManager *mgr, TdcPreferredOutputFormat pref)
+{
+    if (!mgr || !mgr->loop)
+        return;
+    pw_thread_loop_lock(mgr->loop);
+    TdcPreferredOutputFormat old = mgr->cfg.preferred_video;
+    if (old.width != pref.width || old.height != pref.height || old.fps != pref.fps) {
+        mgr->cfg.preferred_video = pref;
+        mgr->camera.preference_pending = true;
+    }
+    apply_preference(&mgr->camera);
+    pw_thread_loop_unlock(mgr->loop);
 }
 
 bool tdc_pw_camera_init(struct TdcOutputManager *mgr)

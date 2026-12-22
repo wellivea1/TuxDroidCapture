@@ -37,6 +37,16 @@ typedef struct TdcVkImageRes {
     VkFormat       format;
 } TdcVkImageRes;
 
+/* Reusing one set for alternating PipeWire/V4L2 resolutions forces a GPU
+ * queue drain and new image allocations twice per frame. Allocate the second
+ * set lazily, and keep the input conversion and readback staging shared. */
+typedef struct {
+    TdcVkImageRes img_lanczos_h;
+    TdcVkImageRes img_bgra_out;
+    TdcVkImageRes img_nv12_y;
+    TdcVkImageRes img_nv12_uv;
+} TdcVkOutputImages;
+
 typedef struct TdcVkBufRes {
     VkBuffer       buffer;
     VkDeviceMemory memory;
@@ -119,6 +129,7 @@ struct TdcVkRenderer {
     VkPipeline            pipe_color;
     VkPipeline            pipe_scale_rgba;
     VkPipeline            pipe_scale_bgra;
+    VkPipeline            pipe_fixed_ewa[3];
     VkPipeline            pipe_nv12_y;
     VkPipeline            pipe_nv12_uv;
     VkDescriptorPool      desc_pool;
@@ -139,12 +150,9 @@ struct TdcVkRenderer {
     TdcVkImageRes         img_u;
     TdcVkImageRes         img_v;
     TdcVkImageRes         img_oriented;
-    TdcVkImageRes         img_lanczos_h;
-    TdcVkImageRes         img_bgra_out;
+    TdcVkOutputImages     outputs[2];
     TdcVkImageRes         img_prev_lanczos_h;
     TdcVkImageRes         img_prev_bgra;
-    TdcVkImageRes         img_nv12_y;
-    TdcVkImageRes         img_nv12_uv;
 
     TdcVkBufRes           staging_up;
     TdcVkBufRes           staging_down;
@@ -608,7 +616,8 @@ static VkPipeline create_quad_pipeline(VkDevice dev,
                                        VkShaderModule vert,
                                        VkShaderModule frag,
                                        VkPipelineLayout layout,
-                                       VkRenderPass rp)
+                                       VkRenderPass rp,
+                                       uint32_t ewa_grid)
 {
     VkPipelineShaderStageCreateInfo stages[2];
     memset(stages, 0, sizeof(stages));
@@ -620,6 +629,10 @@ static VkPipeline create_quad_pipeline(VkDevice dev,
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = frag;
     stages[1].pName = "main";
+    VkSpecializationMapEntry grid_entry = {0, 0, sizeof(ewa_grid)};
+    VkSpecializationInfo grid_info = {1, &grid_entry, sizeof(ewa_grid), &ewa_grid};
+    if (ewa_grid)
+        stages[1].pSpecializationInfo = &grid_info;
 
     VkPipelineVertexInputStateCreateInfo vis;
     memset(&vis, 0, sizeof(vis));
@@ -954,15 +967,21 @@ static bool init_pipelines(TdcVkRenderer *vk)
         return false;
     }
 
-    vk->pipe_color      = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_color, vk->pl_3tex, vk->rp_rgba);
-    vk->pipe_scale_rgba = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_scale, vk->pl_3tex, vk->rp_rgba);
-    vk->pipe_scale_bgra = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_scale, vk->pl_3tex, vk->rp_bgra);
-    vk->pipe_nv12_y     = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_nv12,  vk->pl_1tex, vk->rp_r8);
-    vk->pipe_nv12_uv    = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_nv12,  vk->pl_1tex, vk->rp_rg8);
+    vk->pipe_color      = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_color, vk->pl_3tex, vk->rp_rgba, 0);
+    vk->pipe_scale_rgba = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_scale, vk->pl_3tex, vk->rp_rgba, 0);
+    vk->pipe_scale_bgra = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_scale, vk->pl_3tex, vk->rp_bgra, 0);
+    vk->pipe_nv12_y     = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_nv12,  vk->pl_1tex, vk->rp_r8, 0);
+    vk->pipe_nv12_uv    = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_nv12,  vk->pl_1tex, vk->rp_rg8, 0);
     if (!vk->pipe_color || !vk->pipe_scale_rgba || !vk->pipe_scale_bgra
         || !vk->pipe_nv12_y || !vk->pipe_nv12_uv) {
         return false;
     }
+
+    /* Specialize once up front so zoom, noninteger scales and other
+     * filters do not pay the register cost of the unrolled EWA kernels. */
+    for (uint32_t i = 0; i < 3; ++i)
+        vk->pipe_fixed_ewa[i] = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_scale,
+                                                     vk->pl_3tex, vk->rp_bgra, i + 1);
 
     VkDescriptorPoolSize dps = {
         .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -1781,7 +1800,6 @@ static void record_scale_pass(TdcVkRenderer *vk,
                               TdcVkImageRes *img_dst_bgra,
                               VkDescriptorSet ds_scale_b)
 {
-    (void)ow;
     VkRenderPassBeginInfo rpbi;
     VkViewport dst_vp = {
         .x = (float)(rects->destination.x * (double)dst_w),
@@ -1793,6 +1811,15 @@ static void record_scale_pass(TdcVkRenderer *vk,
     };
     VkRect2D dst_sc = { {0, 0}, {dst_w, dst_h} };
     VkClearValue clear_black = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } };
+
+    /* Fractional crop or letterbox origins need the general filter. */
+    double x = rects->source.x * ow;
+    double y = rects->source.y * oh;
+    bool aligned = x == floor(x) && y == floor(y)
+                   && dst_vp.x == floorf(dst_vp.x) && dst_vp.y == floorf(dst_vp.y);
+    /* Lanczos at integral unit steps is the identity. */
+    if (aligned && sx == 1.0 && sy == 1.0 && scaler == TDC_SCALER_LANCZOS_3)
+        scaler = TDC_SCALER_NEAREST;
 
     if (scaler == TDC_SCALER_LANCZOS_3) {
         TdcVkPushConstants pc_h = {
@@ -1847,6 +1874,12 @@ static void record_scale_pass(TdcVkRenderer *vk,
         if (scaler == TDC_SCALER_EWA_LANCZOS_SHARP) mode = 1.0f;
         else if (scaler == TDC_SCALER_NEAREST)      mode = 3.0f;
 
+        VkPipeline pipeline = vk->pipe_scale_bgra;
+        if (aligned && scaler == TDC_SCALER_EWA_LANCZOS_SHARP && sx == sy) {
+            unsigned grid = sx == 1.0 ? 1u : sx == 1.5 ? 2u : sx == 2.0 ? 3u : 0u;
+            if (grid && vk->pipe_fixed_ewa[grid - 1])
+                pipeline = vk->pipe_fixed_ewa[grid - 1];
+        }
         TdcVkPushConstants pc_s = {
             .axis   = { (float)fmax(1.0, sx), (float)fmax(1.0, sy), 0.0f, mode },
             .region = {
@@ -1865,7 +1898,7 @@ static void record_scale_pass(TdcVkRenderer *vk,
 
         vkCmdSetViewport(cmd, 0u, 1u, &dst_vp);
         vkCmdSetScissor(cmd, 0u, 1u, &dst_sc);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipe_scale_bgra);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 vk->pl_3tex, 0u, 1u, &vk->ds_scale_a[slot_f], 0u, NULL);
         vkCmdPushConstants(cmd, vk->pl_3tex,
@@ -1970,6 +2003,7 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
                                     && !want_out_bgra
                                     && req->prev_width == out_w && req->prev_height == out_h;
     bool need_output_scale = want_out_bgra || want_out_nv12;
+    TdcVkOutputImages *output = &vk->outputs[req->secondary_output ? 1 : 0];
     bool need_separate_prev = want_prev && !share_export_with_output;
 
     TdcCompositionRects rects;
@@ -2058,14 +2092,14 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
     }
 
     if (need_output_scale && !share_export_with_output) {
-        if (!ensure_image_2d(vk, &vk->img_bgra_out, out_w, out_h, VK_FORMAT_B8G8R8A8_UNORM,
+        if (!ensure_image_2d(vk, &output->img_bgra_out, out_w, out_h, VK_FORMAT_B8G8R8A8_UNORM,
                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
                                  | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, vk->rp_bgra)) {
             return false;
         }
     }
     if ((need_output_scale || share_export_with_output) && ssel.effective == TDC_SCALER_LANCZOS_3) {
-        if (!ensure_image_2d(vk, &vk->img_lanczos_h, out_w, oh, VK_FORMAT_R8G8B8A8_UNORM,
+        if (!ensure_image_2d(vk, &output->img_lanczos_h, out_w, oh, VK_FORMAT_R8G8B8A8_UNORM,
                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, vk->rp_rgba)) {
             return false;
         }
@@ -2090,9 +2124,9 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
     }
 
     if (want_out_nv12) {
-        if (!ensure_image_2d(vk, &vk->img_nv12_y, out_w, out_h, VK_FORMAT_R8_UNORM,
+        if (!ensure_image_2d(vk, &output->img_nv12_y, out_w, out_h, VK_FORMAT_R8_UNORM,
                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, vk->rp_r8)
-            || !ensure_image_2d(vk, &vk->img_nv12_uv, out_w / 2u, out_h / 2u, VK_FORMAT_R8G8_UNORM,
+            || !ensure_image_2d(vk, &output->img_nv12_uv, out_w / 2u, out_h / 2u, VK_FORMAT_R8G8_UNORM,
                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, vk->rp_rg8)) {
             return false;
         }
@@ -2124,7 +2158,7 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
 
     TdcVkImageRes *out_target = share_export_with_output
                                     ? &vk->export_slots[export_idx].res
-                                    : &vk->img_bgra_out;
+                                    : &output->img_bgra_out;
     TdcVkImageRes *prev_target = want_prev_dmabuf
                                      ? &vk->export_slots[export_idx].res
                                      : &vk->img_prev_bgra;
@@ -2147,8 +2181,8 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
                      vk->samp_linear,  vk->lut_img.view);
     if ((need_output_scale || share_export_with_output) && ssel.effective == TDC_SCALER_LANCZOS_3) {
         update_desc_3tex(vk->device, vk->ds_scale_b[slot_f],
-                         vk->samp_nearest, vk->img_lanczos_h.view,
-                         vk->samp_linear,  vk->img_lanczos_h.view,
+                         vk->samp_nearest, output->img_lanczos_h.view,
+                         vk->samp_linear,  output->img_lanczos_h.view,
                          vk->samp_linear,  vk->lut_img.view);
     }
     if (need_separate_prev && prev_ssel.effective == TDC_SCALER_LANCZOS_3) {
@@ -2270,7 +2304,7 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
     if (need_output_scale || share_export_with_output) {
         record_scale_pass(vk, cmd, slot_f, &rects, ssel.effective, sx, sy, ow, oh,
                           out_w, out_h,
-                          &vk->img_lanczos_h, out_target, vk->ds_scale_b[slot_f]);
+                          &output->img_lanczos_h, out_target, vk->ds_scale_b[slot_f]);
     }
 
     /* PASS 2b (optional): Separate preview scale -> prev_target */
@@ -2286,7 +2320,7 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
         memset(&rpbi, 0, sizeof(rpbi));
         rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         rpbi.renderPass = vk->rp_r8;
-        rpbi.framebuffer = vk->img_nv12_y.fb;
+        rpbi.framebuffer = output->img_nv12_y.fb;
         rpbi.renderArea.extent = (VkExtent2D){ out_w, out_h };
         vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
@@ -2309,7 +2343,7 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
         memset(&rpbi, 0, sizeof(rpbi));
         rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         rpbi.renderPass = vk->rp_rg8;
-        rpbi.framebuffer = vk->img_nv12_uv.fb;
+        rpbi.framebuffer = output->img_nv12_uv.fb;
         rpbi.renderArea.extent = (VkExtent2D){ uvw, uvh };
         vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
@@ -2345,7 +2379,7 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
     VkDeviceSize nv12_off = 0u;
 
     if (want_out_bgra) {
-        cmd_barrier_image(cmd, vk->img_bgra_out.image,
+        cmd_barrier_image(cmd, output->img_bgra_out.image,
                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                           VK_ACCESS_TRANSFER_READ_BIT,
@@ -2358,7 +2392,7 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
         rcpy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         rcpy.imageSubresource.layerCount = 1u;
         rcpy.imageExtent = (VkExtent3D){ out_w, out_h, 1u };
-        vkCmdCopyImageToBuffer(cmd, vk->img_bgra_out.image,
+        vkCmdCopyImageToBuffer(cmd, output->img_bgra_out.image,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                vk->staging_down.buffer, 1u, &rcpy);
         down_off += bgra_bytes;
@@ -2392,13 +2426,13 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
         rcpy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         rcpy.imageSubresource.layerCount = 1u;
         rcpy.imageExtent = (VkExtent3D){ out_w, out_h, 1u };
-        vkCmdCopyImageToBuffer(cmd, vk->img_nv12_y.image,
+        vkCmdCopyImageToBuffer(cmd, output->img_nv12_y.image,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                vk->staging_down.buffer, 1u, &rcpy);
 
         rcpy.bufferOffset = nv12_off + nv12_y_bytes;
         rcpy.imageExtent = (VkExtent3D){ out_w / 2u, out_h / 2u, 1u };
-        vkCmdCopyImageToBuffer(cmd, vk->img_nv12_uv.image,
+        vkCmdCopyImageToBuffer(cmd, output->img_nv12_uv.image,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                vk->staging_down.buffer, 1u, &rcpy);
     }
@@ -2640,16 +2674,22 @@ void tdc_vk_renderer_destroy(TdcVkRenderer *vk)
         destroy_image_res(vk->device, &vk->img_u);
         destroy_image_res(vk->device, &vk->img_v);
         destroy_image_res(vk->device, &vk->img_oriented);
-        destroy_image_res(vk->device, &vk->img_lanczos_h);
-        destroy_image_res(vk->device, &vk->img_bgra_out);
+        for (unsigned i = 0; i < 2; ++i) {
+            TdcVkOutputImages *output = &vk->outputs[i];
+            destroy_image_res(vk->device, &output->img_lanczos_h);
+            destroy_image_res(vk->device, &output->img_bgra_out);
+            destroy_image_res(vk->device, &output->img_nv12_y);
+            destroy_image_res(vk->device, &output->img_nv12_uv);
+        }
         destroy_image_res(vk->device, &vk->img_prev_lanczos_h);
         destroy_image_res(vk->device, &vk->img_prev_bgra);
-        destroy_image_res(vk->device, &vk->img_nv12_y);
-        destroy_image_res(vk->device, &vk->img_nv12_uv);
 
         if (vk->desc_pool != VK_NULL_HANDLE)       vkDestroyDescriptorPool(vk->device, vk->desc_pool, NULL);
         if (vk->pipe_color != VK_NULL_HANDLE)      vkDestroyPipeline(vk->device, vk->pipe_color, NULL);
         if (vk->pipe_scale_rgba != VK_NULL_HANDLE) vkDestroyPipeline(vk->device, vk->pipe_scale_rgba, NULL);
+        for (unsigned i = 0; i < 3; ++i)
+            if (vk->pipe_fixed_ewa[i])
+                vkDestroyPipeline(vk->device, vk->pipe_fixed_ewa[i], NULL);
         if (vk->pipe_scale_bgra != VK_NULL_HANDLE) vkDestroyPipeline(vk->device, vk->pipe_scale_bgra, NULL);
         if (vk->pipe_nv12_y != VK_NULL_HANDLE)     vkDestroyPipeline(vk->device, vk->pipe_nv12_y, NULL);
         if (vk->pipe_nv12_uv != VK_NULL_HANDLE)    vkDestroyPipeline(vk->device, vk->pipe_nv12_uv, NULL);

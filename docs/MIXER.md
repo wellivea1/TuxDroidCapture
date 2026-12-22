@@ -41,7 +41,7 @@ External input matching requires exactly one matching device. TuxDroid leaves a 
 
 Delay whichever signal arrives first. **A/V sync** adds 0–2,000 ms to the entire mix or outgoing picture. If only one sound source is early, choose its **… → Input delay** and add 0–500 ms. In the example above, the piano receives 80 ms from the mix plus 25 ms on the channel, for a total of 105 ms.
 
-**Timing details** shows configured delays. It excludes device and network latency. Check the receiving app because the framing preview comes before the video delay. The video queue has a 256 MiB budget, so long delays at high resolutions can repeat frames.
+**Timing details** shows configured delays. It excludes device and network latency. Check the receiving app because the framing preview comes before the video delay. When a scene delays video, a separate output clock follows the camera timestamps. It uses the existing delay to smooth delivery, including in **Minimum latency** mode. A zero video delay bypasses this queue. Changing the video delay clears pending pictures. The queue has a 256 MiB budget, so long delays at high resolutions may reduce the delivered frame rate.
 
 ## Connect Astra
 

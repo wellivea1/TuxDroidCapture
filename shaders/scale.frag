@@ -8,6 +8,9 @@
  *   axis.w == 2: Bilinear hardware sampler
  *   axis.w == 3: Nearest (pixel crisp) hardware sampler */
 
+// 0 = arbitrary scale, 1 = native, 2 = 3:2, 3 = 2:1
+layout(constant_id = 0) const uint ewa_grid = 0u;
+
 layout(push_constant) uniform Params {
     vec4 axis;   /* EWA: (sx, sy, 0, 1); Lanczos: (dx, dy, scale, 0); Bilinear: w=2; Nearest: w=3 */
     vec4 region;
@@ -52,6 +55,33 @@ float lanczos3_weight_u(float u) {
     return w;
 }
 
+/* Fixed sampling grids share a kernel across the whole draw. The compiler
+ * folds the polynomial and radius test for every tap. Keep edge extension
+ * and the anti-ringing neighborhood identical to the general EWA path. */
+const float radius = 3.1775989451360266;
+const float radius2 = radius * radius;
+const float inv_radius2 = 1.0 / radius2;
+
+vec3 fixed_ewa(ivec2 origin, ivec2 direction, ivec2 limit,
+               float phase, float ratio, int first, int last) {
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    [[unroll]] for (int y = first; y <= last; ++y) {
+        [[unroll]] for (int x = first; x <= last; ++x) {
+            ivec2 tap = ivec2(x, y);
+            vec2 d = (vec2(phase) - vec2(tap)) * (1.0 / ratio);
+            float u = dot(d, d) * inv_radius2;
+            if (u <= 1.0) {
+                float w = ewa_weight_u(u);
+                ivec2 at = clamp(origin + direction * tap, ivec2(0), limit);
+                sum = fma(vec3(w), texelFetch(image_nearest, at, 0).rgb, sum);
+                total += w;
+            }
+        }
+    }
+    return sum / total;
+}
+
 void main() {
     if (pc.axis.w > 2.5) {
         frag_color = vec4(textureLod(image_nearest, v_uv, 0.0).rgb, 1.0);
@@ -73,9 +103,6 @@ void main() {
         ivec2 max_coord = isize - ivec2(1);
         vec2 scale = max(vec2(1.0), pc.axis.xy);
         vec2 inv_scale = 1.0 / scale;
-        const float radius = 3.1775989451360266;
-        const float radius2 = radius * radius;
-        const float inv_radius2 = 1.0 / radius2;
         ivec2 bound = min(ivec2(16, 16), ivec2(ceil(radius * scale)));
         vec2 rel = pos - base;
 
@@ -94,29 +121,17 @@ void main() {
         vec3 sum = vec3(0.0);
         float total = 0.0;
 
-        /* For a pixel-aligned 3:2 reduction (e.g. 1080p to 720p), the
-         * four sampling phases are reflections of one quarter-pixel kernel.
-         * Use the same weights and edge clamp, but let the compiler fold
-         * the entire footprint and all polynomial evaluations to constants. */
-        if (all(equal(scale, vec2(1.5)))
-            && all(lessThan(abs(abs(rel - 0.5) - 0.25), vec2(0.0005)))) {
-            ivec2 flip = ivec2(greaterThan(rel, vec2(0.5)));
-            ivec2 origin = ibase + flip;
-            ivec2 dir = 1 - 2 * flip;
-            [[unroll]] for (int y = -4; y <= 5; ++y) {
-                [[unroll]] for (int x = -4; x <= 5; ++x) {
-                    ivec2 tap = ivec2(x, y);
-                    vec2 d = (vec2(0.25) - vec2(tap)) * (1.0 / 1.5);
-                    float u = dot(d, d) * inv_radius2;
-                    if (u <= 1.0) {
-                        float w = ewa_weight_u(u);
-                        ivec2 at = clamp(origin + dir * tap, ivec2(0), max_coord);
-                        sum = fma(vec3(w), texelFetch(image_nearest, at, 0).rgb, sum);
-                        total += w;
-                    }
-                }
+        if (ewa_grid != 0u) {
+            vec3 res;
+            if (ewa_grid == 1u) {
+                res = fixed_ewa(ivec2(round(pos)), ivec2(1), max_coord, 0.0, 1.0, -3, 3);
+            } else if (ewa_grid == 2u) {
+                // Four reflected quarter-pixel phases.
+                ivec2 flip = ivec2(greaterThan(rel, vec2(0.5)));
+                res = fixed_ewa(ibase + flip, 1 - 2 * flip, max_coord, 0.25, 1.5, -4, 5);
+            } else {
+                res = fixed_ewa(ibase, ivec2(1), max_coord, 0.5, 2.0, -5, 6);
             }
-            vec3 res = sum / total;
             frag_color = vec4(mix(res, clamp(res, lo, hi), 0.7), 1.0);
             return;
         }

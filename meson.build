@@ -174,6 +174,7 @@ if have_ffmpeg and pipewire_dep.found()
   endif
   tdc_session_lib = static_library('tdc_session',
     'src/media/session.c',
+    'src/media/timed_video.c',
     include_directories: [
       inc,
       include_directories('src/platform'),
@@ -350,6 +351,11 @@ if get_option('tests')
   endif
 
   if have_ffmpeg and pipewire_dep.found()
+    test('timed-video', executable('test_timed_video', 'tests/test_timed_video.c',
+      include_directories: [inc, include_directories('src/platform'),
+        include_directories('src/media'), include_directories('src/render')],
+      dependencies: [threads_dep],
+      link_with: [tdc_session_lib, tdc_platform_lib]))
     session_e2e_exe = executable('test_session_e2e', 'tests/test_session_e2e.c',
       include_directories: [
         inc,
@@ -368,6 +374,9 @@ if get_option('tests')
       ] + (vulkan_dep.found() ? [tdc_vk_lib] : []),
     )
     if glslc_prog.found()
+      test('session-delayed-e2e', session_e2e_exe,
+        args: [meson.current_build_dir(), '--delay'], depends: shader_spvs,
+        timeout: 30, is_parallel: false)
       test('session-full-e2e', session_e2e_exe,
         args: [meson.current_build_dir()], depends: shader_spvs, timeout: 30, is_parallel: false)
     else

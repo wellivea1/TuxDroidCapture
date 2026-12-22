@@ -127,6 +127,8 @@ int main(int argc, char **argv)
         .output_height = vstats.height,
     };
 
+    if (argc > 2 && strcmp(argv[2], "--delay") == 0)
+        atomic_store(&outputs->mic.mix.offset, -115);
     TdcMediaSession *sess = tdc_media_session_start_fd(&plan, &comp, &deps, sv[0]);
     assert(sess != NULL);
 
@@ -247,12 +249,19 @@ int main(int argc, char **argv)
     tdc_preview_frame_unref(pf);
 
     /* 4. Synchronous Stop invalidation: gates preview mailbox + PipeWire outputs immediately! */
+    tdc_media_session_revoke_video(sess);
     tdc_preview_mailbox_invalidate(mailbox, 2u, 2u, 2u);
     tdc_outputs_set_video_gate(outputs, 2u, 2u, TDC_VIDEO_CONTENT_STOPPED_SLATE);
     tdc_outputs_set_audio_gate(outputs, false, false);
 
     assert(tdc_preview_mailbox_acquire(mailbox, ptok) == NULL); /* Old token fenced immediately */
 
+    if (argc > 2) {
+        /* An already scheduled frame must not restore the old live gate. */
+        usleep(160000);
+        assert(atomic_load(&outputs->camera.gate_session_gen) == 2u);
+        assert(atomic_load(&outputs->camera.gate_content_state) == TDC_VIDEO_CONTENT_STOPPED_SLATE);
+    }
     TdcWireHeader close_msg = {
         .magic = TDC_EXPORT_MAGIC, .version = TDC_EXPORT_VERSION,
         .type = TDC_WIRE_MSG_CLOSE, .stream = TDC_WIRE_STREAM_VIDEO,

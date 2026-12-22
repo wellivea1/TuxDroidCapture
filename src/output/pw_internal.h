@@ -51,6 +51,7 @@ typedef struct TdcPwCamera {
     struct spa_source       *timer;
     struct spa_source       *frame_event;
     _Atomic bool             streaming;
+    bool                     preference_pending;
 
     /* Negotiated format (updated under pw_thread_loop lock). */
     bool                     has_format;
@@ -151,6 +152,7 @@ void tdc_pw_mic_destroy(struct TdcOutputManager *mgr);
 
 /* Phase 2 / media-pipeline producer APIs (Agent A internal). */
 bool tdc_outputs_camera_streaming(const TdcOutputManager *mgr);
+void tdc_outputs_prefer_camera_format(TdcOutputManager *mgr, TdcPreferredOutputFormat pref);
 
 /* Lock-free snapshot of the currently negotiated PipeWire camera format. */
 bool tdc_outputs_get_camera_format(const TdcOutputManager *mgr,
