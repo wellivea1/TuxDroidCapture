@@ -19,6 +19,8 @@
 
 #define TDC_AUDIO_RING_SAMPLES 16384u /* Power of 2 */
 #define TDC_AUDIO_RING_MASK    (TDC_AUDIO_RING_SAMPLES - 1u)
+#define TDC_AUDIO_FREEZE_NS    UINT64_C(10000000) /* Reads this late are not jitter */
+#define TDC_AUDIO_FADE_SAMPLES 480u   /* 5 ms at 48 kHz stereo */
 
 typedef struct TdcAudioRing {
     int16_t             samples[TDC_AUDIO_RING_SAMPLES];
@@ -40,6 +42,20 @@ typedef struct TdcAudioRing {
     /* Pre-mute peak meter updated by producer (0.0f..1.0f linear + presence). */
     _Atomic uint32_t    peak_bits; /* IEEE-754 float bits */
     _Atomic bool        has_pcm;
+
+    /* Fewest samples that a consumer read since the producer last looked would
+     * have left over just before a block arrives. INT32_MAX without a read. */
+    _Atomic int32_t     spare;
+    _Atomic uint32_t    last_block;
+
+    /* How long the consumer stopped reading since the producer last looked, in
+     * samples. The other two fields are the consumer's own. */
+    _Atomic uint32_t    frozen;
+    uint64_t            last_read_ns;
+    uint32_t            last_read;
+
+    /* Samples the next read should leave out. Only the consumer may drop them. */
+    _Atomic uint32_t    skip;
 
     /* Loudest interleaved stereo sample since the mixer page last looked. */
     _Atomic uint32_t    meter[2];
@@ -78,6 +94,24 @@ bool tdc_audio_ring_pull_rt(TdcAudioRing *r,
                             int16_t *out_pcm,
                             uint32_t sample_count,
                             uint64_t now_ns);
+
+/* Consumer: call before each read that an application will hear. The phone and
+ * the reader have separate clocks, so a read that now falls right after a block
+ * arrives will one day fall right before it, with a whole block less to take.
+ * This records what would be left over then, and any time the reader froze. */
+void tdc_audio_ring_note_read(TdcAudioRing *r, uint32_t sample_count, uint64_t now_ns);
+
+/* Producer: returns and resets the fewest samples left over. Negative if a read
+ * would have run dry. */
+int32_t tdc_audio_ring_take_spare(TdcAudioRing *r);
+
+/* Producer: returns and resets how long the consumer froze, in samples. Audio
+ * that piled up meanwhile is only late. It does not protect against anything. */
+uint32_t tdc_audio_ring_take_frozen(TdcAudioRing *r);
+
+/* Producer: asks the next read to leave out this many interleaved stereo samples,
+ * fading across the gap. Ignored if that read finds too little queued. */
+void tdc_audio_ring_skip(TdcAudioRing *r, uint32_t sample_count);
 
 /* Current buffered sample count (approximate, wait-free). */
 uint32_t tdc_audio_ring_level(const TdcAudioRing *r);

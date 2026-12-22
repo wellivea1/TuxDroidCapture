@@ -80,6 +80,7 @@ static const char *const scaler_names[] = {
 
 static const char *const pacing_names[] = {
     "Smooth",
+    "Balanced",
     "Minimum latency",
     NULL
 };
@@ -915,7 +916,8 @@ static void settings_build_video(SettingsPage *page, GtkWidget *parent)
     gtk_widget_set_visible(GTK_WIDGET(page->active_options), FALSE);
 
     settings_note(section,
-                  "Smooth buffers one frame before presentation. "
+                  "Smooth hides uneven arrival. Balanced waits a few "
+                  "milliseconds, so rare slow frames can still show. "
                   "Minimum latency presents frames on arrival.");
 
     settings_add_dropdown(page, section, "Preview scaler",
@@ -1489,10 +1491,9 @@ void tdc_ui_settings_page_sync(TdcUiApp *app,
 
     if (pres->next_start_changes && snap->has_active_plan) {
         const TdcStartOptions *active = &snap->active_plan.start_options;
-        const char *pacing = active->pacing == TDC_PACING_SMOOTH
-            ? "Smooth"
-            : active->pacing == TDC_PACING_MINIMUM
-            ? "Minimum latency" : "Unknown";
+        const char *pacing =
+            (unsigned)active->pacing <= (unsigned)TDC_PACING_MINIMUM
+            ? pacing_names[active->pacing] : "Unknown";
         char *format = settings_format_text(active->preferred_output);
         char *text = g_strdup_printf(
             "Active session uses %s · %s · V4L2 %s.",

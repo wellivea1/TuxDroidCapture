@@ -150,6 +150,16 @@ static void test_config_toml_roundtrip_and_write_protect(void)
     assert(decoded.video.preferred_width == 1920u);
     assert(decoded.video.preferred_fps == 60u);
     assert(decoded.video.pacing == TDC_PACING_MINIMUM);
+
+    /* Every pacing choice survives a restart. */
+    for (int p = TDC_PACING_SMOOTH; p <= TDC_PACING_MINIMUM; ++p) {
+        cfg.video.pacing = (TdcPacing)p;
+        assert(tdc_config_encode_toml(&cfg, toml, TDC_CONFIG_TOML_MAX, &len) == TDC_OK);
+        assert(strstr(toml, p == TDC_PACING_BALANCED ? "\"balanced\""
+                          : p == TDC_PACING_SMOOTH ? "\"smooth\"" : "\"minimum\"") != NULL);
+        assert(tdc_config_decode_toml(toml, len, &decoded, &rep) == TDC_OK);
+        assert(rep.status == TDC_CONFIG_LOADED && decoded.video.pacing == (TdcPacing)p);
+    }
     assert(decoded.outputs.v4l2_enabled);
     assert(strcmp(decoded.outputs.v4l2_device, "/dev/video10") == 0);
 

@@ -414,6 +414,7 @@ TdcError tdc_config_validate(const TdcConfig *config,
                          TDC_SETTING_PREFERRED_OUTPUT_FORMAT, SIZE_MAX);
     }
     if (config->video.pacing != TDC_PACING_SMOOTH
+        && config->video.pacing != TDC_PACING_BALANCED
         && config->video.pacing != TDC_PACING_MINIMUM) {
         return cfg_issue(out_issue, TDC_ERR_OUT_OF_RANGE,
                          TDC_CONFIG_SECTION_VIDEO,
@@ -742,6 +743,7 @@ static const CfgEnumEntry cfg_enum_entries[] = {
     { CFG_SCALER, TDC_SCALER_BILINEAR, "bilinear" },
     { CFG_SCALER, TDC_SCALER_NEAREST, "nearest" },
     { CFG_PACING, TDC_PACING_SMOOTH, "smooth" },
+    { CFG_PACING, TDC_PACING_BALANCED, "balanced" },
     { CFG_PACING, TDC_PACING_MINIMUM, "minimum" },
     { CFG_DEPENDENCY, TDC_DEPENDENCY_DEFAULT, "default" },
     { CFG_DEPENDENCY, TDC_DEPENDENCY_CUSTOM, "custom" },

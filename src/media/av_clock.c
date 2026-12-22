@@ -28,9 +28,9 @@ void tdc_av_clock_init(TdcAvClock *clk, TdcPacing pacing)
     memset(clk, 0, sizeof(*clk));
     clk->pacing = pacing;
     clk->frame_interval_us = 33333.333;
-    clk->target_playout_delay_us = (pacing == TDC_PACING_SMOOTH)
-                                       ? (double)TDC_PACING_SMOOTH_INIT_US
-                                       : 0.0;
+    clk->target_playout_delay_us =
+        pacing == TDC_PACING_SMOOTH ? (double)TDC_PACING_SMOOTH_INIT_US
+        : pacing == TDC_PACING_BALANCED ? (double)TDC_PACING_BALANCED_INIT_US : 0.0;
 }
 
 void tdc_av_clock_reset(TdcAvClock *clk)
@@ -80,6 +80,13 @@ static void window_min_and_p90_spread(const TdcAvClock *clk,
     }
     *out_min = lo;
     *out_p90_spread = sorted[hi_idx] - lo;
+}
+
+/* The longest delay that bursts may ask for without overflowing the queue. */
+static double longest_delay(const TdcAvClock *clk)
+{
+    return fmin((double)TDC_PACING_SMOOTH_BURST_MAX_US,
+                (double)TDC_PACING_MAX_FRAMES * clk->frame_interval_us);
 }
 
 /* Seed immediately from the stream. One missing picture must not change
@@ -139,9 +146,10 @@ uint64_t tdc_av_clock_schedule_video(TdcAvClock *clk,
         bool starting = clk->window_count <= 12u;
         double shift = floor_err * (starting ? 0.5 : floor_err < 0.0 ? 0.06 : 0.02);
         clk->offset_us += shift;
-        if (!starting && clk->pacing == TDC_PACING_SMOOTH) {
+        if (!starting && clk->pacing != TDC_PACING_MINIMUM) {
             clk->target_playout_delay_us = clamp_d(clk->target_playout_delay_us - shift,
-                TDC_PACING_SMOOTH_MIN_US, TDC_PACING_SMOOTH_BURST_MAX_US);
+                clk->pacing == TDC_PACING_SMOOTH ? (double)TDC_PACING_SMOOTH_MIN_US : 0.0,
+                longest_delay(clk));
         }
     }
     clk->last_video_pts_us = source_pts_us;
@@ -169,6 +177,7 @@ static double required_delay(const TdcAvClock *clk)
 {
     double worst = -INFINITY;
     double second = -INFINITY;
+    uint32_t bursts = 0u;
     for (uint32_t i = 0u; i < clk->lag_buckets; ++i) {
         if (clk->lag_peak[i] > worst) {
             second = worst;
@@ -176,17 +185,65 @@ static double required_delay(const TdcAvClock *clk)
         } else if (clk->lag_peak[i] > second) {
             second = clk->lag_peak[i];
         }
+        bursts += clk->lag_peak[i] - clk->offset_us > (double)TDC_PACING_SMOOTH_MAX_US;
     }
     /* Cover the peak reached in at least two buckets. A single stall
      * would otherwise inflate the delay for the entire window. */
     if (!isfinite(second)) {
         return clk->target_playout_delay_us;
     }
-    /* Steadily bursty links (Wi-Fi power save, 100-300 ms) may buffer more. */
+    /* Steadily bursty links (Wi-Fi power save, 100-300 ms) may buffer more.
+     * The spread notices a burst at once. The count remembers it in between,
+     * so that the delay does not sink before the next one arrives. */
+    bool bursty = clk->p90_spread_us > 40000.0 || bursts >= TDC_PACING_BURSTS;
     return clamp_d(second - clk->offset_us + (double)TDC_PACING_MARGIN_US,
                    (double)TDC_PACING_SMOOTH_MIN_US,
-                   (double)(clk->p90_spread_us > 40000.0 ? TDC_PACING_SMOOTH_BURST_MAX_US
-                                                 : TDC_PACING_SMOOTH_MAX_US));
+                   bursty ? longest_delay(clk) : (double)TDC_PACING_SMOOTH_MAX_US);
+}
+
+static int compare_d(const void *a, const void *b)
+{
+    double x = *(const double *)a;
+    double y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/* The delay that covers 95% of recent frames, but at most half a period more
+ * than a typical one needs. Hiding rarer or longer hitches is Smooth's job. */
+static double balanced_delay(TdcAvClock *clk, double lag)
+{
+    clk->lag_window[clk->lag_next] = lag;
+    clk->lag_next = (clk->lag_next + 1u) % TDC_AV_LAG_WINDOW;
+    if (clk->lag_count < TDC_AV_LAG_WINDOW) {
+        clk->lag_count++;
+    }
+    if (clk->lag_count == 1u || clk->lag_next % 8u == 0u) {
+        double sorted[TDC_AV_LAG_WINDOW];
+        uint32_t n = clk->lag_count;
+        memcpy(sorted, clk->lag_window, n * sizeof(sorted[0]));
+        qsort(sorted, n, sizeof(sorted[0]), compare_d);
+        clk->balanced_lag = fmin(sorted[(n - 1u) * 95u / 100u] + (double)TDC_PACING_BALANCED_MARGIN_US,
+                                 sorted[n / 2u] + 0.5 * clk->frame_interval_us);
+    }
+    return fmax(0.0, clk->balanced_lag - clk->offset_us);
+}
+
+/* Smooth: tracks the slowest frame of each recent group. */
+static double smooth_delay(TdcAvClock *clk, double lag)
+{
+    if (clk->lag_buckets == 0u || clk->lag_frames >= TDC_AV_LAG_BUCKET_FRAMES) {
+        memmove(&clk->lag_peak[1], &clk->lag_peak[0],
+                (TDC_AV_LAG_BUCKETS - 1u) * sizeof(clk->lag_peak[0]));
+        clk->lag_peak[0] = lag;
+        clk->lag_frames = 0u;
+        if (clk->lag_buckets < TDC_AV_LAG_BUCKETS) {
+            clk->lag_buckets++;
+        }
+    } else if (lag > clk->lag_peak[0]) {
+        clk->lag_peak[0] = lag;
+    }
+    clk->lag_frames++;
+    return required_delay(clk);
 }
 
 uint64_t tdc_av_clock_frame_ready(TdcAvClock *clk,
@@ -206,28 +263,17 @@ uint64_t tdc_av_clock_frame_ready(TdcAvClock *clk,
         return target > (double)finished_us ? (uint64_t)llround(target) : finished_us;
     }
     double lag = (double)finished_us - (double)source_pts_us;
-    if (clk->lag_buckets == 0u || clk->lag_frames >= TDC_AV_LAG_BUCKET_FRAMES) {
-        memmove(&clk->lag_peak[1], &clk->lag_peak[0],
-                (TDC_AV_LAG_BUCKETS - 1u) * sizeof(clk->lag_peak[0]));
-        clk->lag_peak[0] = lag;
-        clk->lag_frames = 0u;
-        if (clk->lag_buckets < TDC_AV_LAG_BUCKETS) {
-            clk->lag_buckets++;
-        }
-    } else if (lag > clk->lag_peak[0]) {
-        clk->lag_peak[0] = lag;
-    }
-    clk->lag_frames++;
-
+    bool smooth = clk->pacing == TDC_PACING_SMOOTH;
     double delay = clk->target_playout_delay_us;
-    double want = required_delay(clk);
+    double want = smooth ? smooth_delay(clk, lag) : balanced_delay(clk, lag);
     double reached = lag - clk->offset_us;
     if (want > delay) {
         /* A late frame has already stretched the picture. Continue from there
          * instead of rushing the following frames back to the old schedule.
+         * Balanced expects the odd late frame and keeps its schedule.
          * Otherwise grow by at most 3% of a frame, which is not visible. */
         double step = 0.03 * clk->frame_interval_us;
-        if (reached > delay) {
+        if (smooth && reached > delay) {
             step = fmax(step, reached - delay);
         }
         delay = fmin(want, delay + step);
@@ -240,9 +286,35 @@ uint64_t tdc_av_clock_frame_ready(TdcAvClock *clk,
     return target > (double)finished_us ? (uint64_t)llround(target) : finished_us;
 }
 
+/* Least audio that any recent read would have left over. */
+static int64_t observe_spare(TdcAvClock *clk, int64_t spare_us)
+{
+    if (clk->spare_buckets == 0u || clk->spare_blocks >= TDC_AV_SPARE_BUCKET_BLOCKS) {
+        memmove(&clk->spare_us[1], &clk->spare_us[0],
+                (TDC_AV_SPARE_BUCKETS - 1u) * sizeof(clk->spare_us[0]));
+        clk->spare_us[0] = TDC_AV_AUDIO_SPARE_UNKNOWN;
+        clk->spare_blocks = 0u;
+        if (clk->spare_buckets < TDC_AV_SPARE_BUCKETS) {
+            clk->spare_buckets++;
+        }
+    }
+    clk->spare_blocks++;
+    if (spare_us < clk->spare_us[0]) {
+        clk->spare_us[0] = spare_us;
+    }
+    int64_t least = TDC_AV_AUDIO_SPARE_UNKNOWN;
+    for (uint32_t i = 0u; i < clk->spare_buckets; ++i) {
+        if (clk->spare_us[i] < least) {
+            least = clk->spare_us[i];
+        }
+    }
+    return least;
+}
+
 double tdc_av_clock_update_audio(TdcAvClock *clk,
                                  int64_t audio_pts_us,
-                                 uint64_t estimated_playout_host_us)
+                                 uint64_t estimated_playout_host_us,
+                                 int64_t spare_us)
 {
     if (clk == NULL || !clk->video_anchored) {
         return 0.0;
@@ -285,8 +357,57 @@ double tdc_av_clock_update_audio(TdcAvClock *clk,
     if (llabs(clk->current_av_offset_us) < 2000LL && fabs(clk->drift_ppm) < 15.0) {
         comp = 0.0;
     }
+    /* Never speed up into an empty buffer, and refill one that is too low. */
+    int64_t least = observe_spare(clk, spare_us);
+    if (least != TDC_AV_AUDIO_SPARE_UNKNOWN) {
+        double refill = (double)(TDC_AV_AUDIO_SPARE_US - least) * 0.1; /* 1 ms short -> 100 ppm */
+        comp = clamp_d(fmax(comp, refill), -TDC_AV_MAX_COMP_PPM, TDC_AV_MAX_COMP_PPM);
+    }
     clk->compensation_ppm = comp;
     return comp;
+}
+
+int64_t tdc_av_clock_audio_skip(TdcAvClock *clk, int64_t frozen_us)
+{
+    if (clk == NULL || clk->spare_buckets == 0u) {
+        return 0;
+    }
+    if (frozen_us > 0) {
+        /* What was left over before the freeze no longer applies. */
+        clk->frozen_us += frozen_us;
+        clk->spare_buckets = 0u;
+        return 0;
+    }
+
+    int64_t surplus = 0;
+    if (clk->calm_blocks == 0u || clk->spare_us[0] < clk->calm_spare_us) {
+        clk->calm_spare_us = clk->spare_us[0];
+    }
+    if (++clk->calm_blocks >= TDC_AV_CALM_BLOCKS) {
+        if (clk->calm_spare_us != TDC_AV_AUDIO_SPARE_UNKNOWN) {
+            surplus = clk->calm_spare_us - TDC_AV_AUDIO_SPARE_US;
+        }
+        clk->calm_blocks = 0u;
+    }
+    if (clk->frozen_us > 0 && clk->spare_buckets >= 2u) {
+        int64_t least = clk->spare_us[0] < clk->spare_us[1] ? clk->spare_us[0] : clk->spare_us[1];
+        if (least != TDC_AV_AUDIO_SPARE_UNKNOWN) {
+            least -= TDC_AV_AUDIO_SPARE_US;
+            surplus = least < clk->frozen_us ? least : clk->frozen_us;
+            clk->frozen_us = 0;
+        }
+    }
+    if (surplus > clk->current_av_offset_us) {
+        surplus = clk->current_av_offset_us;
+    }
+    if (surplus < TDC_AV_AUDIO_SKIP_US) {
+        return 0;
+    }
+    clk->spare_buckets = 0u;
+    clk->calm_blocks = 0u;
+    clk->current_av_offset_us -= surplus;
+    clk->av_last_error_us -= surplus;
+    return surplus;
 }
 
 int tdc_timerfd_create_monotonic(void)

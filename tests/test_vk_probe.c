@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -167,6 +168,66 @@ static void verify_gpu_4scalers_and_transforms(TdcVkRenderer *vk)
     puts("Vulkan GPU 4-scaler + dual-output + rotate/mirror/Fit + NV12 pack: OK");
 }
 
+/* Asking for a preview must not change the camera picture, whether the preview
+ * is a copy of it or composed separately, and native size must not filter. */
+static void verify_camera_before_preview(TdcVkRenderer *vk)
+{
+    if (!tdc_vk_renderer_can_export_dmabuf(vk))
+        return;
+    static uint8_t pixels[96 * 60 * 3 / 2];
+    static uint8_t alone[sizeof(pixels)], shown[sizeof(pixels)], plain[sizeof(pixels)];
+    for (size_t i = 0; i < sizeof(pixels); ++i)
+        pixels[i] = (uint8_t)((i * 29u) ^ (i >> 3));
+    TdcCpuSourceFrame src = {
+        .width = 96, .height = 60, .format = TDC_DIAG_VIDEO_NV12,
+        .data = pixels, .size = sizeof(pixels),
+    };
+    TdcComposition comp;
+    tdc_composition_defaults(&comp);
+    const TdcSize sizes[] = {{96, 60}, {64, 40}};
+    for (unsigned i = 0; i < 2; ++i) {
+        size_t bytes = (size_t)sizes[i].width * sizes[i].height * 3 / 2;
+        TdcVkComposeRequest req = {
+            .cpu_src = &src, .comp = &comp, .primary_target = TDC_COMPOSITION_OUTPUT,
+            .out_width = sizes[i].width, .out_height = sizes[i].height,
+            .out_nv12 = alone, .out_nv12_cap = sizeof(alone),
+        };
+        comp.output_scaler = TDC_SCALER_NEAREST;
+        req.out_nv12 = plain;
+        assert(tdc_vk_renderer_compose_ex(vk, &req));
+        comp.output_scaler = TDC_SCALER_EWA_LANCZOS_SHARP;
+        req.out_nv12 = alone;
+        assert(tdc_vk_renderer_compose_ex(vk, &req));
+        assert((memcmp(alone, plain, bytes) == 0) == (i == 0));
+
+        /* More rounds than there are in-flight and export slots. */
+        for (unsigned round = 0; round < 16; ++round) {
+            bool copy = round % 2 == 0;
+            int released = 0;
+            TdcVkDmaBufPreview preview = {.dmabuf_fd = -1, .acquire_sync_fd = -1};
+            comp.preview_scaler = copy ? comp.output_scaler : TDC_SCALER_LANCZOS_3;
+            req.out_nv12 = shown;
+            req.prev_width = copy ? sizes[i].width : 48;
+            req.prev_height = copy ? sizes[i].height : 30;
+            req.prev_same_as_output = copy;
+            req.prev_dmabuf_out = &preview;
+            req.hw_release_fn = dummy_hw_release;
+            req.hw_release_ud = &released;
+            memset(shown, 0, sizeof(shown));
+            assert(tdc_vk_renderer_compose_ex(vk, &req));
+            assert(released == 1 && preview.release_ctx != NULL && preview.dmabuf_fd >= 0);
+            assert(preview.width == req.prev_width && preview.height == req.prev_height);
+            assert(memcmp(alone, shown, bytes) == 0);
+            if (preview.acquire_sync_fd >= 0) {
+                struct pollfd done = {.fd = preview.acquire_sync_fd, .events = POLLIN};
+                assert(poll(&done, 1, 2000) == 1);
+            }
+            tdc_vk_dmabuf_preview_release(preview.release_ctx);
+        }
+    }
+    puts("Vulkan GPU camera picture independent of the preview: OK");
+}
+
 static void verify_ewa_fixed_grids(TdcVkRenderer *vk)
 {
     /* Exercise all four subpixel phases, high contrast and image edges.
@@ -181,8 +242,8 @@ static void verify_ewa_fixed_grids(TdcVkRenderer *vk)
     TdcComposition comp;
     tdc_composition_defaults(&comp);
     comp.output_scaler = TDC_SCALER_EWA_LANCZOS_SHARP;
-    const TdcSize sizes[] = {{96, 60}, {64, 40}, {48, 30}};
-    for (unsigned i = 0; i < 3; ++i) {
+    const TdcSize sizes[] = {{64, 40}, {48, 30}};
+    for (unsigned i = 0; i < 2; ++i) {
         TdcVkComposeRequest req = {
             .cpu_src = &src, .comp = &comp, .primary_target = TDC_COMPOSITION_OUTPUT,
             .out_width = sizes[i].width, .out_height = sizes[i].height,
@@ -192,9 +253,7 @@ static void verify_ewa_fixed_grids(TdcVkRenderer *vk)
         assert(tdc_vk_renderer_compose_ex(vk, &req));
         req.secondary_output = true;
         req.out_bgra = reference;
-        /* At native scale a tiny crop changes which side of the center
-         * the anti-ringing clamp samples. Use the identical transform. */
-        if (i != 0) comp.digital_zoom = 1.000001;
+        comp.digital_zoom = 1.000001;
         assert(tdc_vk_renderer_compose_ex(vk, &req));
         for (size_t j = 0; j < sizes[i].width * sizes[i].height * 4; ++j)
             assert(abs((int)fast[j] - reference[j]) <= 1);
@@ -237,6 +296,7 @@ int main(int argc, char **argv)
     if (shader_dir != NULL) {
         assert(tdc_vk_renderer_shaders_ready(vk));
         verify_gpu_4scalers_and_transforms(vk);
+        verify_camera_before_preview(vk);
         verify_ewa_fixed_grids(vk);
     }
 

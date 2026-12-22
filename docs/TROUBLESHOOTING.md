@@ -48,6 +48,7 @@ Most connection or device issues can be diagnosed directly inside the app using 
 ## Video stutters
 
 - In **Settings**, use **Smooth** pacing. It estimates the frame interval from the source timestamps and buffers recurring transport, decode and rendering delays. It adapts to bursty Wi-Fi and lets isolated stalls age out without holding the buffer at the worst observed delay.
+- **Balanced** covers about 95% of recent frames and waits at most half a frame longer than a typical one needs. Use it over USB when **Smooth** feels too slow. It cannot hide Wi-Fi bursts.
 - **Minimum latency** publishes each ready picture immediately when the scene has no video delay. USB and Wi-Fi arrival gaps can still reach the receiver. If the scene already delays video for A/V sync, TuxDroid uses that time to absorb jitter. The local preview stays immediate. Audio-only delays do not activate the video queue.
 - Check that the app is an optimized build. Build folders created before December 2026 are not. See [Building](BUILDING.md).
 - Check the camera rate, preferred output rate and receiving app separately. TuxDroid offers the preferred size and rate to new PipeWire connections. A receiver can choose a different format, and an active receiver keeps its negotiated format until it disconnects. A 60 fps camera can feed a 30 fps stream. A camera delivering 59.5 fps on a 60 Hz display also causes a repeated refresh about every two seconds, even when every source picture reaches the virtual camera.
@@ -84,7 +85,7 @@ The handoff timestamp is recorded when at least one virtual output accepts the p
 - Open **Mixer** with **Ctrl+5**. Unmute the relevant inputs. If a channel shows **Disconnected** or **Turned off**, use **Refresh routes**. If the piano keeps turning off, look for a second `pipewire` or `wireplumber` process holding the sound card, stop it and replug the piano. Test a USB piano with played notes. An internal metronome may be audible in the room but absent from the USB stream.
 - Check that **Mute** (<kbd>Ctrl</kbd>+<kbd>M</kbd>) is unchecked in the **Outputs** bar.
 - Use **Outputs → Test input** to verify **TuxDroid Microphone** receives live audio levels locally.
-- In **Settings**, try switching pacing between **Smooth** and **Minimum latency** if your wireless connection has jitter.
+- In **Settings**, use **Smooth** pacing if your wireless connection has jitter. **Balanced** and **Minimum latency** let Wi-Fi bursts through.
 
 ---
 

@@ -52,6 +52,7 @@ Configure defaults in **Settings** (`Ctrl+3`) or tune preview and output scaling
 | Pacing mode | Behavior |
 |---|---|
 | **Smooth** *(default)* | Steady frame pacing for video calls and recordings. Adds just enough delay to hide uneven arrival |
+| **Balanced** | Waits a few milliseconds to even out ordinary frames. A rare slow frame can still show. Best over USB |
 | **Minimum latency** | Prioritizes the freshest frame for live demos and screen mirroring |
 
 ---

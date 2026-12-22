@@ -377,6 +377,9 @@ if get_option('tests')
       test('session-delayed-e2e', session_e2e_exe,
         args: [meson.current_build_dir(), '--delay'], depends: shader_spvs,
         timeout: 30, is_parallel: false)
+      test('session-preview-e2e', session_e2e_exe,
+        args: [meson.current_build_dir(), '--preview'], depends: shader_spvs,
+        timeout: 30, is_parallel: false)
       test('session-full-e2e', session_e2e_exe,
         args: [meson.current_build_dir()], depends: shader_spvs, timeout: 30, is_parallel: false)
     else

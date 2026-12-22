@@ -100,6 +100,7 @@ struct TdcVkRenderer {
     VkQueue           gfx_queue;
     VkCommandPool     cmd_pool;
     VkCommandBuffer   cmd_bufs[TDC_VK_INFLIGHT_SLOTS];
+    VkCommandBuffer   prev_bufs[TDC_VK_INFLIGHT_SLOTS]; /* Preview behind a camera picture */
     VkFence           fence;
     VkFence           export_fence;
 
@@ -129,7 +130,7 @@ struct TdcVkRenderer {
     VkPipeline            pipe_color;
     VkPipeline            pipe_scale_rgba;
     VkPipeline            pipe_scale_bgra;
-    VkPipeline            pipe_fixed_ewa[3];
+    VkPipeline            pipe_fixed_ewa[2]; /* 3:2 and 2:1 */
     VkPipeline            pipe_nv12_y;
     VkPipeline            pipe_nv12_uv;
     VkDescriptorPool      desc_pool;
@@ -979,7 +980,7 @@ static bool init_pipelines(TdcVkRenderer *vk)
 
     /* Specialize once up front so zoom, noninteger scales and other
      * filters do not pay the register cost of the unrolled EWA kernels. */
-    for (uint32_t i = 0; i < 3; ++i)
+    for (uint32_t i = 0; i < 2; ++i)
         vk->pipe_fixed_ewa[i] = create_quad_pipeline(vk->device, vk->vert_quad, vk->frag_scale,
                                                      vk->pl_3tex, vk->rp_bgra, i + 1);
 
@@ -1207,7 +1208,8 @@ TdcVkRenderer *tdc_vk_renderer_create(const char *shader_dir,
         ifi.format = VK_FORMAT_B8G8R8A8_UNORM;
         ifi.type = VK_IMAGE_TYPE_2D;
         ifi.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-        ifi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ifi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+                  | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
         VkExternalImageFormatProperties eifp;
         memset(&eifp, 0, sizeof(eifp));
@@ -1264,7 +1266,8 @@ TdcVkRenderer *tdc_vk_renderer_create(const char *shader_dir,
     cbai.commandPool = vk->cmd_pool;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = TDC_VK_INFLIGHT_SLOTS;
-    if (vkAllocateCommandBuffers(vk->device, &cbai, vk->cmd_bufs) != VK_SUCCESS) {
+    if (vkAllocateCommandBuffers(vk->device, &cbai, vk->cmd_bufs) != VK_SUCCESS
+        || vkAllocateCommandBuffers(vk->device, &cbai, vk->prev_bufs) != VK_SUCCESS) {
         tdc_vk_renderer_destroy(vk);
         return NULL;
     }
@@ -1392,7 +1395,8 @@ static bool ensure_export_slot(TdcVkRenderer *vk,
     ici.arrayLayers = 1u;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+              | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -1817,8 +1821,8 @@ static void record_scale_pass(TdcVkRenderer *vk,
     double y = rects->source.y * oh;
     bool aligned = x == floor(x) && y == floor(y)
                    && dst_vp.x == floorf(dst_vp.x) && dst_vp.y == floorf(dst_vp.y);
-    /* Lanczos at integral unit steps is the identity. */
-    if (aligned && sx == 1.0 && sy == 1.0 && scaler == TDC_SCALER_LANCZOS_3)
+    /* Nothing to resample when every output pixel is one source pixel. */
+    if (aligned && sx == 1.0 && sy == 1.0)
         scaler = TDC_SCALER_NEAREST;
 
     if (scaler == TDC_SCALER_LANCZOS_3) {
@@ -1876,7 +1880,7 @@ static void record_scale_pass(TdcVkRenderer *vk,
 
         VkPipeline pipeline = vk->pipe_scale_bgra;
         if (aligned && scaler == TDC_SCALER_EWA_LANCZOS_SHARP && sx == sy) {
-            unsigned grid = sx == 1.0 ? 1u : sx == 1.5 ? 2u : sx == 2.0 ? 3u : 0u;
+            unsigned grid = sx == 1.5 ? 1u : sx == 2.0 ? 2u : 0u;
             if (grid && vk->pipe_fixed_ewa[grid - 1])
                 pipeline = vk->pipe_fixed_ewa[grid - 1];
         }
@@ -1907,6 +1911,71 @@ static void record_scale_pass(TdcVkRenderer *vk,
         vkCmdDraw(cmd, 4u, 1u, 0u, 0u);
         vkCmdEndRenderPass(cmd);
     }
+}
+
+/* Copies the finished camera canvas into the exported preview image. */
+static void record_preview_copy(VkCommandBuffer cmd, VkImage from, VkImage to,
+                                uint32_t w, uint32_t h)
+{
+    cmd_barrier_image(cmd, from,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT);
+    cmd_barrier_image(cmd, to,
+                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageCopy region;
+    memset(&region, 0, sizeof(region));
+    region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.srcSubresource.layerCount = 1u;
+    region.dstSubresource = region.srcSubresource;
+    region.extent = (VkExtent3D){ w, h, 1u };
+    vkCmdCopyImage(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+}
+
+/* Queues the preview batch without waiting for it. *out_sync_fd signals when
+ * it is done, or is -1 if it already is. The in-flight slot keeps a copy so
+ * the command buffer is not reused early. False if nothing was queued. */
+static bool submit_preview(TdcVkRenderer *vk, uint32_t slot_f, int *out_sync_fd)
+{
+    VkSubmitInfo si;
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers = &vk->prev_bufs[slot_f];
+    vkResetFences(vk->device, 1u, &vk->export_fence);
+    if (vkQueueSubmit(vk->gfx_queue, 1u, &si, vk->export_fence) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkFenceGetFdInfoKHR info;
+    memset(&info, 0, sizeof(info));
+    info.sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR;
+    info.fence = vk->export_fence;
+    info.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+    int fd = -1;
+    if (vk->pfn_get_fence_fd(vk->device, &info, &fd) != VK_SUCCESS) {
+        (void)vkWaitForFences(vk->device, 1u, &vk->export_fence, VK_TRUE, UINT64_MAX);
+        return true;
+    }
+    if (fd < 0) {
+        return true;
+    }
+    set_cloexec(fd);
+    int own = dup_cloexec(fd);
+    if (own < 0) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        (void)poll(&pfd, 1u, 2000);
+        close(fd);
+        return true;
+    }
+    vk->inflight[slot_f].sync_fd = own;
+    vk->inflight_cursor = (slot_f + 1u) % TDC_VK_INFLIGHT_SLOTS;
+    *out_sync_fd = fd;
+    return true;
 }
 
 bool tdc_vk_renderer_can_import_dmabuf(const TdcVkRenderer *vk)
@@ -2003,8 +2072,16 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
                                     && !want_out_bgra
                                     && req->prev_width == out_w && req->prev_height == out_h;
     bool need_output_scale = want_out_bgra || want_out_nv12;
+    /* The camera picture must not wait for the preview. Finish it first and
+     * compose or copy the preview in a second batch. */
+    bool preview_later = want_prev_dmabuf && need_output_scale
+                         && vk->can_export_sync_fd && vk->export_fence != VK_NULL_HANDLE;
+    bool copy_preview = preview_later && share_export_with_output;
+    if (copy_preview) {
+        share_export_with_output = false;
+    }
     TdcVkOutputImages *output = &vk->outputs[req->secondary_output ? 1 : 0];
-    bool need_separate_prev = want_prev && !share_export_with_output;
+    bool need_separate_prev = want_prev && !share_export_with_output && !copy_preview;
 
     TdcCompositionRects rects;
     if (tdc_composition_rects(req->comp, (TdcSize){sw, sh},
@@ -2308,8 +2385,19 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
     }
 
     /* PASS 2b (optional): Separate preview scale -> prev_target */
-    if (need_separate_prev) {
-        record_scale_pass(vk, cmd, slot_f, &prev_rects, prev_ssel.effective, psx, psy, ow, oh,
+    VkCommandBuffer prev_cmd = cmd;
+    if (preview_later) {
+        prev_cmd = vk->prev_bufs[slot_f];
+        vkResetCommandBuffer(prev_cmd, 0);
+        if (vkBeginCommandBuffer(prev_cmd, &bi) != VK_SUCCESS) {
+            destroy_imported_nv12(vk->device, &imported);
+            return false;
+        }
+    }
+    if (copy_preview) {
+        record_preview_copy(prev_cmd, output->img_bgra_out.image, prev_target->image, out_w, out_h);
+    } else if (need_separate_prev) {
+        record_scale_pass(vk, prev_cmd, slot_f, &prev_rects, prev_ssel.effective, psx, psy, ow, oh,
                           req->prev_width, req->prev_height,
                           &vk->img_prev_lanczos_h, prev_target, vk->ds_prev_scale_b[slot_f]);
     }
@@ -2363,13 +2451,22 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
 
     /* Release exported DMA-BUF preview image to external queue (GTK4/Wayland). */
     if (want_prev_dmabuf && export_idx >= 0) {
-        cmd_barrier_image_qf(cmd, vk->export_slots[export_idx].res.image,
-                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+        cmd_barrier_image_qf(prev_cmd, vk->export_slots[export_idx].res.image,
+                             copy_preview ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                                          : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_IMAGE_LAYOUT_GENERAL,
+                             copy_preview ? VK_ACCESS_TRANSFER_WRITE_BIT
+                                          : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
                              0,
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             copy_preview ? VK_PIPELINE_STAGE_TRANSFER_BIT
+                                          : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                                                | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                              vk->gfx_queue_family, VK_QUEUE_FAMILY_EXTERNAL);
+    }
+    if (preview_later && vkEndCommandBuffer(prev_cmd) != VK_SUCCESS) {
+        destroy_imported_nv12(vk->device, &imported);
+        return false;
     }
 
     /* Readback copies into persistent cached host-visible staging_down buffer. */
@@ -2574,6 +2671,14 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
         }
     }
 
+    /* Queued only now, because it slows the camera batch and its copy down. */
+    if (preview_later && !submit_preview(vk, slot_f, &gtk_sync_fd)) {
+        /* The camera picture is good. Skip this preview. */
+        close(pre_lease->dmabuf_fd);
+        free(pre_lease);
+        pre_lease = NULL;
+    }
+
     if (pre_lease != NULL && export_idx >= 0) {
         TdcVkExportSlot *es = &vk->export_slots[export_idx];
         atomic_fetch_add_explicit(&vk->export_pool->refs, 1u, memory_order_relaxed);
@@ -2687,7 +2792,7 @@ void tdc_vk_renderer_destroy(TdcVkRenderer *vk)
         if (vk->desc_pool != VK_NULL_HANDLE)       vkDestroyDescriptorPool(vk->device, vk->desc_pool, NULL);
         if (vk->pipe_color != VK_NULL_HANDLE)      vkDestroyPipeline(vk->device, vk->pipe_color, NULL);
         if (vk->pipe_scale_rgba != VK_NULL_HANDLE) vkDestroyPipeline(vk->device, vk->pipe_scale_rgba, NULL);
-        for (unsigned i = 0; i < 3; ++i)
+        for (unsigned i = 0; i < 2; ++i)
             if (vk->pipe_fixed_ewa[i])
                 vkDestroyPipeline(vk->device, vk->pipe_fixed_ewa[i], NULL);
         if (vk->pipe_scale_bgra != VK_NULL_HANDLE) vkDestroyPipeline(vk->device, vk->pipe_scale_bgra, NULL);

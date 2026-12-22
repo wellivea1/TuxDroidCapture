@@ -17,6 +17,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -27,6 +28,9 @@
 #include <unistd.h>
 
 #define TDC_DECODED_QUEUE_CAP 12u
+#define TDC_BALANCED_QUEUE_CAP 3u
+_Static_assert(TDC_DECODED_QUEUE_CAP > TDC_PACING_MAX_FRAMES + 1u,
+               "a full playout delay must not drop frames");
 #define TDC_REPORT_INTERVAL_US UINT64_C(50000)
 
 typedef struct TdcDecodedSlot {
@@ -71,6 +75,7 @@ struct TdcMediaSession {
 
     /* Mode-aware decoded frame ring: reader/decoder -> render/pacing thread.
      *  - MINIMUM pacing: latest only, or one pair within scene delay.
+     *  - BALANCED pacing: up to TDC_BALANCED_QUEUE_CAP, so a stall cannot build up delay.
      *  - SMOOTH pacing:  FIFO up to TDC_DECODED_QUEUE_CAP (absorbs Wi-Fi DTIM bursts). */
     pthread_mutex_t     frame_mu;
     pthread_cond_t      frame_cond;
@@ -169,6 +174,7 @@ typedef struct DecodeCtx {
 /* Runs on reader/decoder thread: deposits decoded frame into the bounded ring
  * so the socket reader NEVER stalls on Vulkan, PipeWire, or pacing.
  *  - MINIMUM pacing: latest only, except a burst pair with explicit delay.
+ *  - BALANCED pacing: a few frames, then drop-oldest.
  *  - SMOOTH pacing:  FIFO depth up to TDC_DECODED_QUEUE_CAP (absorbs Wi-Fi DTIM bursts). */
 static void on_session_decoded_frame(const TdcDecodedFrame *frame, void *userdata)
 {
@@ -179,9 +185,10 @@ static void on_session_decoded_frame(const TdcDecodedFrame *frame, void *userdat
         return;
     }
 
-    uint32_t max_q = (s->plan.start_options.pacing == TDC_PACING_MINIMUM)
-                         ? 1u
-                         : TDC_DECODED_QUEUE_CAP;
+    TdcPacing pacing = s->plan.start_options.pacing;
+    uint32_t max_q = pacing == TDC_PACING_MINIMUM ? 1u
+                   : pacing == TDC_PACING_BALANCED ? TDC_BALANCED_QUEUE_CAP
+                   : TDC_DECODED_QUEUE_CAP;
     TdcGeneration ep = atomic_load_explicit(&s->video_epoch, memory_order_acquire);
 
     pthread_mutex_lock(&s->frame_mu);
@@ -287,9 +294,12 @@ static uint64_t paced_target(const TdcMediaSession *s,
                              uint32_t queued_behind)
 {
     /* After a stall longer than the playout delay, space queued frames apart.
-     * Recover faster when at least three more pictures are already waiting. */
+     * Recover faster when at least three more pictures are already waiting.
+     * Balanced only keeps them from landing on the same display refresh. */
     if (s->last_publish_us != 0u && queued_behind > 0u) {
-        uint64_t min_step = (uint64_t)(frame_dt_us * ((queued_behind >= 3u) ? 0.78 : 0.88));
+        double step = s->plan.start_options.pacing == TDC_PACING_BALANCED ? 0.5
+                    : queued_behind >= 3u ? 0.78 : 0.88;
+        uint64_t min_step = (uint64_t)(frame_dt_us * step);
         uint64_t max_step = (uint64_t)(frame_dt_us * 1.15);
         if (target_us < s->last_publish_us + min_step) {
             return s->last_publish_us + min_step;
@@ -303,7 +313,7 @@ static uint64_t paced_target(const TdcMediaSession *s,
 
 static void wait_until(TdcMediaSession *s, uint64_t pace_us, double frame_dt_us)
 {
-    if (s->plan.start_options.pacing != TDC_PACING_SMOOTH || s->cancel_flag != 0) {
+    if (s->plan.start_options.pacing == TDC_PACING_MINIMUM || s->cancel_flag != 0) {
         return;
     }
     uint64_t now_us = tdc_clock_monotonic_ns() / 1000ULL;
@@ -363,7 +373,7 @@ static uint64_t schedule_finished(TdcMediaSession *s, const TdcDecodedSlot *slot
                          + s->av_clk.target_playout_delay_us;
     *frame_dt_us = s->av_clk.frame_interval_us;
     pthread_mutex_unlock(&s->clk_mu);
-    if (s->plan.start_options.pacing != TDC_PACING_SMOOTH) {
+    if (s->plan.start_options.pacing == TDC_PACING_MINIMUM) {
         return finished_us;
     }
     if ((double)finished_us > deadline_us + 1000.0) {
@@ -1003,7 +1013,7 @@ static void render_decoded_slot(TdcMediaSession *s,
     uint64_t target_us = schedule_finished(s, slot, started_us, rendered_us,
                                            queued_behind, &frame_dt_us);
 
-    /* 3c. Smooth cadence pacing (only remaining slack after GPU work). */
+    /* 3c. Cadence pacing (only remaining slack after GPU work). */
     wait_until(s, target_us, frame_dt_us);
 
     if (s->cancel_flag != 0) {
@@ -1061,6 +1071,17 @@ static void render_decoded_slot(TdcMediaSession *s,
         }
     }
 
+    TdcTimedPicture picture = {
+        .sequence = s->video_seq,
+        .has_v4l2 = v4l2_active && (!v4l2_diff_size || v4l2_sec_ok),
+    };
+    trace_frame(s, slot, rendered_us, target_us, pub_us, queued_behind, started_us,
+                output_us ? s->delay.ready_frame : 0, output_us, delayed && out_ok ? &picture : NULL);
+    if (delayed && out_ok) {
+        if (!tdc_timed_video_submit(s->timed, picture, slot->pts_us, pub_us))
+            s->dropped_frames++;
+    }
+
     /* 5. Publish preview frame (zero-copy DMA-BUF or zero-copy CPU BGRA). */
     if (prev_ok && prev_is_dmabuf && prev_dma.release_ctx != NULL) {
         TdcPreviewFrameDesc desc;
@@ -1085,6 +1106,14 @@ static void render_decoded_slot(TdcMediaSession *s,
             desc.payload.dmabuf.planes[i].fd = -1;
         }
         desc.payload.dmabuf.acquire_sync_fd = prev_dma.acquire_sync_fd;
+
+        /* The camera picture has left already. GTK draws as soon as it hears
+         * of a preview. One that is still being composed would miss that
+         * refresh and often be replaced before the next. */
+        if (prev_dma.acquire_sync_fd >= 0) {
+            struct pollfd pfd = { .fd = prev_dma.acquire_sync_fd, .events = POLLIN, .revents = 0 };
+            (void)poll(&pfd, 1u, 50);
+        }
 
         TdcPreviewFrame *pf = tdc_preview_frame_create(&desc, release_preview_dmabuf,
                                                        prev_dma.release_ctx);
@@ -1121,17 +1150,6 @@ static void render_decoded_slot(TdcMediaSession *s,
         }
     }
     free(ppix);
-
-    TdcTimedPicture picture = {
-        .sequence = s->video_seq,
-        .has_v4l2 = v4l2_active && (!v4l2_diff_size || v4l2_sec_ok),
-    };
-    trace_frame(s, slot, rendered_us, target_us, pub_us, queued_behind, started_us,
-                output_us ? s->delay.ready_frame : 0, output_us, delayed && out_ok ? &picture : NULL);
-    if (delayed && out_ok) {
-        if (!tdc_timed_video_submit(s->timed, picture, slot->pts_us, pub_us))
-            s->dropped_frames++;
-    }
 
     /* 6. Emit metadata-only video frame report to controller. */
     report_video_frame(s, slot, tdc_clock_monotonic_ns() / 1000ULL);
@@ -1380,9 +1398,19 @@ static void *session_thread_main(void *arg)
                         ring_delay_us = ((uint64_t)level_frames * 1000000ULL) / 48000ULL;
                     }
                     uint64_t playout_us = now_us + ring_delay_us + tdc_audio_pipe_delay_us(apipe);
+                    int32_t spare = ring != NULL ? tdc_audio_ring_take_spare(ring) : INT32_MAX;
+                    int64_t spare_us = spare == INT32_MAX ? TDC_AV_AUDIO_SPARE_UNKNOWN
+                                                          : (int64_t)spare * 1000000 / (48000 * 2);
+                    int64_t frozen_us = ring != NULL
+                        ? (int64_t)tdc_audio_ring_take_frozen(ring) * 1000 / 96 : 0;
                     pthread_mutex_lock(&s->clk_mu);
-                    double comp_ppm = tdc_av_clock_update_audio(&s->av_clk, hdr.pts_us, playout_us);
+                    double comp_ppm = tdc_av_clock_update_audio(&s->av_clk, hdr.pts_us,
+                                                                playout_us, spare_us);
+                    int64_t skip_us = tdc_av_clock_audio_skip(&s->av_clk, frozen_us);
                     pthread_mutex_unlock(&s->clk_mu);
+                    if (skip_us > 0) {
+                        tdc_audio_ring_skip(ring, (uint32_t)(skip_us * 48 / 1000) * 2u);
+                    }
                     (void)tdc_audio_pipe_set_compensation_ppm(apipe, comp_ppm);
 
                     bool has_pcm = false;

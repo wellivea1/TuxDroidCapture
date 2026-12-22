@@ -13,6 +13,7 @@
 #include <libavutil/opt.h>
 
 #include <assert.h>
+#include <poll.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -46,8 +47,32 @@ static void on_session_ev(const TdcEvent *ev, void *user_data)
     }
 }
 
+typedef struct PreviewCheck {
+    TdcPreviewMailbox *mailbox;
+    _Atomic uint32_t shared, unfinished;
+} PreviewCheck;
+
+/* GTK draws right after this. A picture the GPU is still composing would
+ * miss that refresh. Runs on the render thread, like the app's own hook. */
+static void on_preview(void *user_data)
+{
+    PreviewCheck *check = user_data;
+    TdcPreviewToken token = { .session_gen = 1u, .video_epoch = 1u, .preview_vis_gen = 1u };
+    TdcPreviewFrame *frame = tdc_preview_mailbox_acquire(check->mailbox, token);
+    if (frame == NULL) return;
+    const TdcPreviewFrameDesc *desc = tdc_preview_frame_desc(frame);
+    if (desc->kind == TDC_PREVIEW_KIND_DMABUF) {
+        struct pollfd done = { .fd = desc->payload.dmabuf.acquire_sync_fd, .events = POLLIN };
+        atomic_fetch_add(&check->shared, 1u);
+        if (done.fd >= 0 && poll(&done, 1, 0) != 1) atomic_fetch_add(&check->unfinished, 1u);
+    }
+    tdc_preview_frame_unref(frame);
+}
+
 int main(int argc, char **argv)
 {
+    bool delay = argc > 2 && strcmp(argv[2], "--delay") == 0;
+    bool preview = argc > 2 && strcmp(argv[2], "--preview") == 0;
     const char *shader_dir = (argc > 1) ? argv[1] : NULL;
     const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_H264);
     if (enc == NULL) {
@@ -97,8 +122,10 @@ int main(int argc, char **argv)
     int sv[2] = {-1, -1};
     assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
 
-    TdcPreviewMailbox *mailbox = tdc_preview_mailbox_create(NULL, NULL);
+    static PreviewCheck check;
+    TdcPreviewMailbox *mailbox = tdc_preview_mailbox_create(preview ? on_preview : NULL, &check);
     assert(mailbox != NULL);
+    check.mailbox = mailbox;
 
     TdcLaunchPlan plan;
     memset(&plan, 0, sizeof(plan));
@@ -123,16 +150,17 @@ int main(int argc, char **argv)
         .adb_exe = NULL,
         .shader_dir = shader_dir,
         .allow_vaapi = false,
+        .prefer_dmabuf_preview = preview,
         .output_width = vstats.width,
         .output_height = vstats.height,
     };
 
-    if (argc > 2 && strcmp(argv[2], "--delay") == 0)
+    if (delay)
         atomic_store(&outputs->mic.mix.offset, -115);
     TdcMediaSession *sess = tdc_media_session_start_fd(&plan, &comp, &deps, sv[0]);
     assert(sess != NULL);
 
-    /* 3. Stream Export Protocol v4: OPEN(video) + OPEN(audio) + 8 bright H.264 frames + 440Hz PCM + HEARTBEAT. */
+    /* 3. Stream Export Protocol v4: OPEN(video) + OPEN(audio) + 16 bright H.264 frames + 440Hz PCM + HEARTBEAT. */
     uint32_t seq = 1u;
     TdcWireHeader open_v = {
         .magic = TDC_EXPORT_MAGIC, .version = TDC_EXPORT_VERSION,
@@ -175,7 +203,8 @@ int main(int argc, char **argv)
         pcm[2 * i + 1] = v;
     }
 
-    for (int i = 0; i < 8; ++i) {
+    /* Reports come at most every 50 ms, so send many more frames than are checked. */
+    for (int i = 0; i < 16; ++i) {
         /* Bright white/light-grey source frame (Y=220) to contrast sharply against Stopped slate (Y~40). */
         memset(f->data[0], 220, (size_t)f->linesize[0] * 180u);
         memset(f->data[1], 128, (size_t)f->linesize[1] * 90u);
@@ -245,7 +274,12 @@ int main(int argc, char **argv)
     assert(pf != NULL);
     const TdcPreviewFrameDesc *pdesc = tdc_preview_frame_desc(pf);
     assert(pdesc->size.width == vstats.width && pdesc->size.height == vstats.height);
-    assert(pdesc->payload.cpu.pixels[1] > 180u); /* Bright preview pixel */
+    if (pdesc->kind == TDC_PREVIEW_KIND_CPU_BGRA)
+        assert(pdesc->payload.cpu.pixels[1] > 180u); /* Bright preview pixel */
+    if (preview)
+        printf("Previews shared with the GPU: %u, unfinished: %u\n",
+               atomic_load(&check.shared), atomic_load(&check.unfinished));
+    assert(atomic_load(&check.unfinished) == 0u);
     tdc_preview_frame_unref(pf);
 
     /* 4. Synchronous Stop invalidation: gates preview mailbox + PipeWire outputs immediately! */
@@ -256,7 +290,7 @@ int main(int argc, char **argv)
 
     assert(tdc_preview_mailbox_acquire(mailbox, ptok) == NULL); /* Old token fenced immediately */
 
-    if (argc > 2) {
+    if (delay) {
         /* An already scheduled frame must not restore the old live gate. */
         usleep(160000);
         assert(atomic_load(&outputs->camera.gate_session_gen) == 2u);

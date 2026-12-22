@@ -77,7 +77,7 @@ Adjust your framing and image quality live without dropping your call:
 | **Zoom & pan** | Scroll `1.0×`–`8.0×` toward the cursor and drag to reposition; double-click to reset |
 | **Rotate & mirror** | Turn `0°` / `90°` / `180°` / `270°` and flip horizontally or vertically |
 | **Framing** | Switch between **Fit**, **Fill**, and **Stretch** |
-| **Pacing** | Choose **Smooth** for steady video calls or **Minimum latency** for live screen demos |
+| **Pacing** | Choose **Smooth** for steady video calls, **Balanced** for low delay over USB, or **Minimum latency** for live screen demos |
 | **Hide preview** | Reclaim window space while your virtual camera keeps streaming |
 | **Appearance** | Follow your **System** theme or choose **Light** or **Dark** |
 

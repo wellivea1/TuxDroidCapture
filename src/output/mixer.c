@@ -110,6 +110,8 @@ static bool mix(TdcOutputManager *mgr, int16_t *dst, unsigned count, uint64_t no
         else if (i && !unheard && level > count + EXTERNAL_BACKLOG)
             /* Two device clocks drift apart. Do not let that become latency. */
             atomic_fetch_add(&r->read_idx, (level - count - 480) & ~1u);
+        if (!i && !unheard)
+            tdc_audio_ring_note_read(r, count, now);
         memset(m->scratch + take, 0, (count - take) * sizeof(*m->scratch));
         bool got = take && tdc_audio_ring_pull_rt(r, m->scratch, take, now);
         unsigned delay = ctl[i] >> 32;
@@ -187,8 +189,10 @@ static bool mix(TdcOutputManager *mgr, int16_t *dst, unsigned count, uint64_t no
 bool tdc_mix_process(TdcOutputManager *mgr, int16_t *dst, unsigned count, uint64_t now)
 {
     TdcMixer *m = &mgr->mic.mix;
-    if (!m->enabled)
+    if (!m->enabled) {
+        tdc_audio_ring_note_read(&mgr->mic.ring, count, now);
         return tdc_audio_ring_pull_rt(&mgr->mic.ring, dst, count, now);
+    }
     m->last_run_ns = now;
     if (atomic_exchange(&m->busy, true)) {
         /* The first quantum of a new consumer met a meter update. */

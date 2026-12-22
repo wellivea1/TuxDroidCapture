@@ -8,7 +8,7 @@
  *   axis.w == 2: Bilinear hardware sampler
  *   axis.w == 3: Nearest (pixel crisp) hardware sampler */
 
-// 0 = arbitrary scale, 1 = native, 2 = 3:2, 3 = 2:1
+// 0 = arbitrary scale, 1 = 3:2, 2 = 2:1. Native size is never filtered.
 layout(constant_id = 0) const uint ewa_grid = 0u;
 
 layout(push_constant) uniform Params {
@@ -124,8 +124,6 @@ void main() {
         if (ewa_grid != 0u) {
             vec3 res;
             if (ewa_grid == 1u) {
-                res = fixed_ewa(ivec2(round(pos)), ivec2(1), max_coord, 0.0, 1.0, -3, 3);
-            } else if (ewa_grid == 2u) {
                 // Four reflected quarter-pixel phases.
                 ivec2 flip = ivec2(greaterThan(rel, vec2(0.5)));
                 res = fixed_ewa(ibase + flip, 1 - 2 * flip, max_coord, 0.25, 1.5, -4, 5);

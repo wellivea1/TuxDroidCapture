@@ -34,6 +34,7 @@ typedef enum TdcOrientation {
 
 typedef enum TdcPacing {
     TDC_PACING_SMOOTH = 0,
+    TDC_PACING_BALANCED,
     TDC_PACING_MINIMUM
 } TdcPacing;
 

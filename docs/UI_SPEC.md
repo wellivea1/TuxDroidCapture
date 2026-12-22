@@ -2676,7 +2676,7 @@ A failed optional V4L2 output produces a visible warning while healthy PipeWire 
 | [ 1920 x 1080 / 30                 v ]  [ EWA Lanczos sharp               v ]  |
 |                                                                                |
 | Presentation pacing        Next start   Output scaling                   Live  |
-| [ Smooth priority                  v ]  [ EWA Lanczos sharp               v ]  |
+| [ Smooth                           v ]  [ EWA Lanczos sharp               v ]  |
 |                                                                                |
 | Buffer one frame before presentation.  GPU renderer                            |
 |                                         Vulkan                                 |
@@ -2747,14 +2747,15 @@ The settings model must preserve this independence across:
 
 ### Presentation pacing
 
-Retain the existing two pacing styles.
+Offer three pacing styles.
 
 | Choice | Behavior |
 |---|---|
-| Smooth priority | Buffer one frame before shared presentation |
+| Smooth | Wait long enough to cover the slowest recurring frames |
+| Balanced | Wait long enough for ordinary frames, at most half a frame period beyond a typical one |
 | Minimum latency | Present on arrival without intentional frame buffering |
 
-Default to Smooth priority.
+Default to Smooth.
 
 The setting applies on the next explicit Start.
 
@@ -2764,7 +2765,7 @@ Show active and pending values when they differ.
 Presentation pacing                      Next start
 [ Minimum latency                              v ]
 
-Active session uses Smooth priority.
+Active session uses Smooth.
 ```
 
 Both preview and virtual video outputs consume the same presentation schedule.

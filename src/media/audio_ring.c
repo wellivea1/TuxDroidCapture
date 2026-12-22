@@ -38,6 +38,12 @@ void tdc_audio_ring_init(TdcAudioRing *r) {
     atomic_init(&r->has_pcm, false);
     atomic_init(&r->meter[0], 0u);
     atomic_init(&r->meter[1], 0u);
+    atomic_init(&r->spare, INT32_MAX);
+    atomic_init(&r->last_block, 0u);
+    atomic_init(&r->skip, 0u);
+    atomic_init(&r->frozen, 0u);
+    r->last_read_ns = 0u;
+    r->last_read = 0u;
 }
 
 void tdc_audio_ring_set_gate(TdcAudioRing *r, bool session_live, bool audio_enabled) {
@@ -103,6 +109,7 @@ uint32_t tdc_audio_ring_push(TdcAudioRing *r,
     float peak = (float)tdc_audio_ring_meter(r, pcm, sample_count) / 32768.0f;
     atomic_store_explicit(&r->peak_bits, float_to_bits(peak), memory_order_relaxed);
     atomic_store_explicit(&r->has_pcm, true, memory_order_release);
+    atomic_store_explicit(&r->last_block, sample_count, memory_order_relaxed);
     atomic_store_explicit(&r->last_write_ns, now_ns, memory_order_release);
 
     uint32_t w = atomic_load_explicit(&r->write_idx, memory_order_relaxed);
@@ -163,9 +170,27 @@ bool tdc_audio_ring_pull_rt(TdcAudioRing *r,
         return false;
     }
 
+    /* A queue that was flushed since the request has nothing to spare. */
+    uint32_t skip = atomic_exchange_explicit(&r->skip, 0u, memory_order_relaxed);
+    if (skip > avail || avail - skip < sample_count) {
+        skip = 0u;
+    }
+    uint32_t from = rd;
+    rd += skip;
+    avail -= skip;
+
     uint32_t take = (avail < sample_count) ? avail : sample_count;
     for (uint32_t i = 0u; i < take; i++) {
         out_pcm[i] = r->samples[(rd + i) & TDC_AUDIO_RING_MASK];
+    }
+    if (skip > 0u) {
+        uint32_t fade = (take < TDC_AUDIO_FADE_SAMPLES) ? take : TDC_AUDIO_FADE_SAMPLES;
+        for (uint32_t i = 0u; i < fade; i++) {
+            int32_t old = r->samples[(from + i) & TDC_AUDIO_RING_MASK];
+            /* Both channels of a frame get the same weight. */
+            int32_t in = (int32_t)(i & ~1u);
+            out_pcm[i] = (int16_t)((old * ((int32_t)fade - in) + out_pcm[i] * in) / (int32_t)fade);
+        }
     }
     if (take > 0u) {
         atomic_store_explicit(&r->read_idx, rd + take, memory_order_release);
@@ -177,6 +202,44 @@ bool tdc_audio_ring_pull_rt(TdcAudioRing *r,
         atomic_fetch_add_explicit(&r->underrun_samples, missing, memory_order_relaxed);
     }
     return take > 0u;
+}
+
+void tdc_audio_ring_note_read(TdcAudioRing *r, uint32_t sample_count, uint64_t now_ns) {
+    uint64_t last_ns = atomic_load_explicit(&r->last_write_ns, memory_order_acquire);
+    uint64_t block = atomic_load_explicit(&r->last_block, memory_order_relaxed);
+    /* Interleaved stereo at 48 kHz: 96 samples per ms recorded by the phone
+     * since the last block, but not here yet. */
+    uint64_t pending = now_ns > last_ns ? (now_ns - last_ns) / 1000u * 96u / 1000u : 0u;
+    int32_t spare = (int32_t)tdc_audio_ring_level(r) - (int32_t)sample_count;
+    if (pending < block) {
+        spare -= (int32_t)(block - pending);
+    }
+    uint64_t due_ns = r->last_read_ns + (uint64_t)r->last_read * 1000000u / 96u;
+    if (r->last_read_ns != 0u && now_ns > due_ns + TDC_AUDIO_FREEZE_NS) {
+        uint64_t late_ms = (now_ns - due_ns) / 1000000u;
+        atomic_fetch_add_explicit(&r->frozen, (uint32_t)(late_ms < 1000u ? late_ms : 1000u) * 96u,
+                                  memory_order_relaxed);
+    }
+    r->last_read_ns = now_ns;
+    r->last_read = sample_count;
+
+    int32_t least = atomic_load_explicit(&r->spare, memory_order_relaxed);
+    /* Losing a race with take_spare() only repeats an older value once. */
+    if (spare < least) {
+        atomic_store_explicit(&r->spare, spare, memory_order_relaxed);
+    }
+}
+
+int32_t tdc_audio_ring_take_spare(TdcAudioRing *r) {
+    return atomic_exchange_explicit(&r->spare, INT32_MAX, memory_order_relaxed);
+}
+
+uint32_t tdc_audio_ring_take_frozen(TdcAudioRing *r) {
+    return atomic_exchange_explicit(&r->frozen, 0u, memory_order_relaxed);
+}
+
+void tdc_audio_ring_skip(TdcAudioRing *r, uint32_t sample_count) {
+    atomic_store_explicit(&r->skip, sample_count & ~1u, memory_order_relaxed);
 }
 
 uint32_t tdc_audio_ring_level(const TdcAudioRing *r) {
