@@ -77,6 +77,7 @@ struct TdcMediaSession {
     _Atomic uint64_t    video_epoch;
     uint64_t            video_seq;
     uint64_t            last_publish_us;
+    bool                v4l2_streaming_reported;
     _Atomic uint64_t    event_seq;
 
     /* Single-owner Vulkan GPU renderer + scratch buffers (owned exclusively by render thread) */
@@ -212,6 +213,85 @@ static void on_session_decoded_frame(const TdcDecodedFrame *frame, void *userdat
     pthread_mutex_unlock(&s->frame_mu);
 }
 
+static void nv12_to_i420(const uint8_t *nv12,
+                         uint8_t *i420,
+                         uint32_t width,
+                         uint32_t height)
+{
+    size_t y_bytes = (size_t)width * (size_t)height;
+    size_t uv_pairs = ((size_t)width / 2u) * ((size_t)height / 2u);
+    memcpy(i420, nv12, y_bytes);
+    const uint8_t *uv = nv12 + y_bytes;
+    uint8_t *dst_u = i420 + y_bytes;
+    uint8_t *dst_v = dst_u + uv_pairs;
+    for (size_t i = 0u; i < uv_pairs; ++i) {
+        dst_u[i] = uv[2u * i];
+        dst_v[i] = uv[2u * i + 1u];
+    }
+}
+
+static void emit_v4l2_report(TdcMediaSession *s)
+{
+    if (s == NULL || s->deps.on_event == NULL || s->deps.v4l2_sink == NULL) {
+        return;
+    }
+    TdcEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = TDC_EVENT_V4L2_CHANGED;
+    ev.origin = TDC_ORIGIN_V4L2;
+    ev.token.kind = TDC_OP_V4L2;
+    ev.token.operation_rev = UINT64_C(1);
+    ev.sequence = atomic_fetch_add_explicit(&s->event_seq, 1u, memory_order_relaxed) + 1u;
+    ev.observed_at_us = tdc_clock_monotonic_ns() / 1000ULL;
+    tdc_v4l2_sink_report(s->deps.v4l2_sink, &ev.data.v4l2);
+    ev.error = ev.data.v4l2.error;
+    s->deps.on_event(&ev, s->deps.event_user_data);
+}
+
+static void pace_smooth_wait(TdcMediaSession *s,
+                             uint64_t target_us,
+                             double frame_dt_us,
+                             uint32_t queued_behind)
+{
+    if (s->plan.start_options.pacing != TDC_PACING_SMOOTH || s->cancel_flag != 0) {
+        return;
+    }
+    uint64_t post_render_us = tdc_clock_monotonic_ns() / 1000ULL;
+    uint64_t pace_us = target_us;
+
+    /* When draining a burst before av_clock's cushion finishes ramping up,
+     * enforce smooth catchup spacing (~85% of source interval) rather than
+     * dumping frames back-to-back in 2 ms! */
+    if (s->last_publish_us != 0u && queued_behind > 0u) {
+        uint64_t min_step = (uint64_t)(frame_dt_us * ((queued_behind >= 8u) ? 0.78 : 0.88));
+        uint64_t max_step = (uint64_t)(frame_dt_us * 1.15);
+        if (pace_us < s->last_publish_us + min_step) {
+            pace_us = s->last_publish_us + min_step;
+        } else if (queued_behind >= 9u && pace_us > s->last_publish_us + max_step) {
+            pace_us = s->last_publish_us + max_step;
+        }
+    }
+
+    if (pace_us > post_render_us + 400ULL) {
+        uint64_t max_wait = (uint64_t)fmax(frame_dt_us * 1.5, 50000.0);
+        uint64_t capped_us = (pace_us > post_render_us + max_wait)
+                                 ? (post_render_us + max_wait)
+                                 : pace_us;
+        struct timespec abs_ts;
+        abs_ts.tv_sec = (time_t)(capped_us / 1000000ULL);
+        abs_ts.tv_nsec = (long)((capped_us % 1000000ULL) * 1000ULL);
+
+        pthread_mutex_lock(&s->frame_mu);
+        while (!s->render_stop && s->cancel_flag == 0) {
+            int rc = pthread_cond_timedwait(&s->frame_cond, &s->frame_mu, &abs_ts);
+            if (rc == ETIMEDOUT) {
+                break;
+            }
+        }
+        pthread_mutex_unlock(&s->frame_mu);
+    }
+}
+
 static void render_decoded_slot(TdcMediaSession *s,
                                 TdcDecodedSlot *slot,
                                 uint32_t queued_behind)
@@ -233,7 +313,7 @@ static void render_decoded_slot(TdcMediaSession *s,
         return;
     }
 
-    /* 2. Snapshot live composition + preview visibility safely. */
+    /* 2. Snapshot live composition + preview visibility + active virtual outputs. */
     TdcComposition comp;
     bool prev_active = false;
     TdcGeneration prev_vis_gen = 0u;
@@ -246,22 +326,130 @@ static void render_decoded_slot(TdcMediaSession *s,
     prev_canvas = s->preview_canvas;
     pthread_mutex_unlock(&s->live_mu);
 
-    uint32_t out_w = (s->deps.output_width >= 16u) ? (s->deps.output_width & ~1u) : 1280u;
-    uint32_t out_h = (s->deps.output_height >= 16u) ? (s->deps.output_height & ~1u) : 720u;
-    bool need_nv12 = (s->deps.v4l2_sink != NULL)
-                     || (s->deps.outputs != NULL
-                         && (tdc_outputs_camera_streaming(s->deps.outputs) || s->video_seq == 0u));
-    size_t nv12_bytes = tdc_slate_buffer_size(out_w, out_h, TDC_SLATE_FMT_NV12);
-    if (need_nv12 && s->out_nv12_cap < nv12_bytes) {
-        uint8_t *nb = (uint8_t *)realloc(s->out_nv12, nv12_bytes);
-        if (nb == NULL) {
+    bool pw_active = (s->deps.outputs != NULL
+                      && (tdc_outputs_camera_streaming(s->deps.outputs) || s->video_seq == 0u));
+    bool v4l2_active = (s->deps.v4l2_sink != NULL);
+    bool want_preview = (prev_active && s->deps.preview_mailbox != NULL);
+
+    s->video_seq++;
+
+    /* Fast skip when preview is hidden/unmapped AND no virtual output consumer is active:
+     * zero GPU submission, zero DMA-BUF refs, zero CPU copies! */
+    if (!pw_active && !v4l2_active && !want_preview) {
+        pace_smooth_wait(s, target_us, frame_dt_us, queued_behind);
+        if (s->cancel_flag != 0) {
             return;
         }
-        s->out_nv12 = nb;
-        s->out_nv12_cap = nv12_bytes;
+        uint64_t pub_us = tdc_clock_monotonic_ns() / 1000ULL;
+        s->last_publish_us = pub_us;
+
+        TdcEventData ed;
+        memset(&ed, 0, sizeof(ed));
+        ed.video_frame.video_epoch = slot->video_epoch;
+        ed.video_frame.frame_sequence = s->video_seq;
+        ed.video_frame.source_pts_us = slot->pts_us;
+        ed.video_frame.received_at_us = slot->arrival_us;
+        ed.video_frame.ready_at_us = pub_us;
+        ed.video_frame.source_size.width = slot->width;
+        ed.video_frame.source_size.height = slot->height;
+        ed.video_frame.keyframe = slot->keyframe;
+        session_emit(s, TDC_EVENT_VIDEO_FRAME_READY, TDC_ORIGIN_VIDEO_PIPELINE, TDC_OK, &ed);
+        return;
     }
 
-    bool want_preview = (prev_active && s->deps.preview_mailbox != NULL);
+    uint32_t def_w = (s->deps.output_width >= 16u) ? (s->deps.output_width & ~1u) : 1280u;
+    uint32_t def_h = (s->deps.output_height >= 16u) ? (s->deps.output_height & ~1u) : 720u;
+
+    /* Dynamically follow PipeWire's negotiated resolution & pixel format so
+     * consumers negotiating 1080p/720p/480p or NV12/I420/BGRA always get live video. */
+    uint32_t pw_w = def_w;
+    uint32_t pw_h = def_h;
+    TdcSlateFormat pw_fmt = TDC_SLATE_FMT_NV12;
+    if (pw_active) {
+        uint32_t nw = 0u, nh = 0u;
+        TdcSlateFormat nf = TDC_SLATE_FMT_NV12;
+        if (tdc_outputs_get_camera_format(s->deps.outputs, &nw, &nh, &nf, NULL, NULL)
+            && nw >= 16u && nh >= 16u) {
+            pw_w = nw & ~1u;
+            pw_h = nh & ~1u;
+            pw_fmt = nf;
+        }
+    }
+
+    uint32_t v4l2_w = def_w;
+    uint32_t v4l2_h = def_h;
+    TdcSlateFormat v4l2_fmt = TDC_SLATE_FMT_NV12;
+    if (v4l2_active) {
+        tdc_v4l2_sink_get_format(s->deps.v4l2_sink, &v4l2_w, &v4l2_h, &v4l2_fmt);
+    }
+
+    uint32_t out_w = pw_active ? pw_w : (v4l2_active ? v4l2_w : def_w);
+    uint32_t out_h = pw_active ? pw_h : (v4l2_active ? v4l2_h : def_h);
+    bool v4l2_diff_size = (v4l2_active && pw_active && (v4l2_w != pw_w || v4l2_h != pw_h));
+
+    bool need_primary_bgra = (pw_active && pw_fmt == TDC_SLATE_FMT_BGRA);
+    bool need_primary_nv12 = (pw_active && pw_fmt != TDC_SLATE_FMT_BGRA)
+                             || (v4l2_active && !v4l2_diff_size);
+
+    size_t primary_nv12_bytes = tdc_slate_buffer_size(out_w, out_h, TDC_SLATE_FMT_NV12);
+    size_t primary_bgra_bytes = tdc_slate_buffer_size(out_w, out_h, TDC_SLATE_FMT_BGRA);
+    size_t pw_bytes = pw_active ? tdc_slate_buffer_size(pw_w, pw_h, pw_fmt) : 0u;
+
+    /* Zero-extra-copy destination buffer wiring:
+     *   - PipeWire NV12/BGRA -> write Vulkan readback directly into PipeWire slot.
+     *   - V4L2-only (or PipeWire BGRA + V4L2 NV12) -> write directly into V4L2 MMAP buffer! */
+    uint32_t pw_slot_idx = UINT32_MAX;
+    uint8_t *pw_slot_ptr = NULL;
+    if (pw_active && pw_bytes > 0u) {
+        pw_slot_ptr = tdc_outputs_begin_video_slot(s->deps.outputs, pw_bytes, &pw_slot_idx);
+    }
+
+    uint8_t *v4l2_mmap_ptr = NULL;
+    size_t v4l2_mmap_size = 0u;
+    TdcSlateFormat v4l2_mmap_fmt = TDC_SLATE_FMT_NV12;
+    bool v4l2_direct_primary = false;
+    bool v4l2_direct_secondary = false;
+
+    uint8_t *primary_nv12_dst = NULL;
+    size_t primary_nv12_cap = 0u;
+    uint8_t *primary_bgra_dst = NULL;
+    size_t primary_bgra_cap = 0u;
+
+    if (need_primary_bgra && pw_slot_ptr != NULL) {
+        primary_bgra_dst = pw_slot_ptr;
+        primary_bgra_cap = primary_bgra_bytes;
+    }
+
+    if (need_primary_nv12) {
+        if (pw_active && pw_fmt == TDC_SLATE_FMT_NV12 && pw_slot_ptr != NULL) {
+            primary_nv12_dst = pw_slot_ptr;
+            primary_nv12_cap = primary_nv12_bytes;
+        } else if (v4l2_active && !v4l2_diff_size
+                   && (!pw_active || pw_fmt == TDC_SLATE_FMT_BGRA)) {
+            v4l2_mmap_ptr = tdc_v4l2_sink_begin_frame(s->deps.v4l2_sink,
+                                                      &v4l2_mmap_size, &v4l2_mmap_fmt);
+            if (v4l2_mmap_ptr != NULL && v4l2_mmap_fmt == TDC_SLATE_FMT_NV12
+                && v4l2_mmap_size >= primary_nv12_bytes) {
+                primary_nv12_dst = v4l2_mmap_ptr;
+                primary_nv12_cap = v4l2_mmap_size;
+                v4l2_direct_primary = true;
+            }
+        }
+        if (primary_nv12_dst == NULL) {
+            if (s->out_nv12_cap < primary_nv12_bytes) {
+                uint8_t *nb = (uint8_t *)realloc(s->out_nv12, primary_nv12_bytes);
+                if (nb == NULL) {
+                    if (v4l2_direct_primary) tdc_v4l2_sink_abort_frame(s->deps.v4l2_sink);
+                    return;
+                }
+                s->out_nv12 = nb;
+                s->out_nv12_cap = primary_nv12_bytes;
+            }
+            primary_nv12_dst = s->out_nv12;
+            primary_nv12_cap = s->out_nv12_cap;
+        }
+    }
+
     bool same_scaler = (comp.preview_scaler == comp.output_scaler);
     uint32_t pw = out_w;
     uint32_t ph = out_h;
@@ -284,16 +472,22 @@ static void render_decoded_slot(TdcMediaSession *s,
     uint8_t *ppix = NULL;
     size_t pbytes = want_preview ? ((size_t)pw * (size_t)ph * 4u) : 0u;
 
-    s->video_seq++;
-
     bool out_ok = false;
     bool prev_ok = false;
     bool prev_is_dmabuf = false;
 
+    TdcVkDmaBufInput dma_in;
+    bool have_dma_in = false;
+    TdcCpuSourceFrame cpu_src = {
+        .width = slot->width,
+        .height = slot->height,
+        .format = slot->format,
+        .data = slot->data,
+        .size = slot->size,
+    };
+
     /* 3a. Zero-copy Vulkan GPU path: VA-API DRM_PRIME import + linear BGRA DMA-BUF export! */
     if (vk_ready) {
-        TdcVkDmaBufInput dma_in;
-        bool have_dma_in = false;
         if (slot->hw_frame != NULL && tdc_vk_renderer_can_import_dmabuf(s->vk_renderer)) {
             TdcHwDmaBufPlanes pl;
             if (tdc_hw_frame_get_dmabuf(slot->hw_frame, &pl)) {
@@ -313,13 +507,6 @@ static void render_decoded_slot(TdcMediaSession *s,
             }
         }
 
-        TdcCpuSourceFrame cpu_src = {
-            .width = slot->width,
-            .height = slot->height,
-            .format = slot->format,
-            .data = slot->data,
-            .size = slot->size,
-        };
         if (!have_dma_in && slot->hw_frame != NULL) {
             size_t fb_sz = 0u;
             if (tdc_hw_frame_transfer_cpu_nv12(slot->hw_frame,
@@ -346,12 +533,15 @@ static void render_decoded_slot(TdcMediaSession *s,
             vreq.primary_target = TDC_COMPOSITION_OUTPUT;
             vreq.out_width = out_w;
             vreq.out_height = out_h;
-            vreq.out_nv12 = need_nv12 ? s->out_nv12 : NULL;
-            vreq.out_nv12_cap = need_nv12 ? s->out_nv12_cap : 0u;
+            vreq.out_bgra = primary_bgra_dst;
+            vreq.out_bgra_cap = primary_bgra_cap;
+            vreq.out_nv12 = primary_nv12_dst;
+            vreq.out_nv12_cap = primary_nv12_cap;
             vreq.prev_width = pw;
             vreq.prev_height = ph;
             vreq.prev_dmabuf_out = &prev_dma;
-            vreq.prev_same_as_output = (same_scaler && pw == out_w && ph == out_h);
+            vreq.prev_same_as_output = (same_scaler && pw == out_w && ph == out_h
+                                        && primary_bgra_dst == NULL);
 
             if (tdc_vk_renderer_compose_ex(s->vk_renderer, &vreq)) {
                 out_ok = true;
@@ -381,9 +571,18 @@ static void render_decoded_slot(TdcMediaSession *s,
             vreq.primary_target = TDC_COMPOSITION_OUTPUT;
             vreq.out_width = out_w;
             vreq.out_height = out_h;
-            vreq.out_nv12 = need_nv12 ? s->out_nv12 : NULL;
-            vreq.out_nv12_cap = need_nv12 ? s->out_nv12_cap : 0u;
-            if (ppix != NULL && same_scaler && pw == out_w && ph == out_h) {
+            vreq.out_nv12 = primary_nv12_dst;
+            vreq.out_nv12_cap = primary_nv12_cap;
+            if (primary_bgra_dst != NULL) {
+                vreq.out_bgra = primary_bgra_dst;
+                vreq.out_bgra_cap = primary_bgra_cap;
+                if (ppix != NULL && !(same_scaler && pw == out_w && ph == out_h)) {
+                    vreq.prev_width = pw;
+                    vreq.prev_height = ph;
+                    vreq.prev_bgra = ppix;
+                    vreq.prev_bgra_cap = pbytes;
+                }
+            } else if (ppix != NULL && same_scaler && pw == out_w && ph == out_h) {
                 vreq.out_bgra = ppix;
                 vreq.out_bgra_cap = pbytes;
             } else if (ppix != NULL) {
@@ -394,7 +593,12 @@ static void render_decoded_slot(TdcMediaSession *s,
             }
             if (tdc_vk_renderer_compose_ex(s->vk_renderer, &vreq)) {
                 out_ok = true;
-                prev_ok = (ppix != NULL);
+                if (ppix != NULL) {
+                    if (primary_bgra_dst != NULL && same_scaler && pw == out_w && ph == out_h) {
+                        memcpy(ppix, primary_bgra_dst, pbytes);
+                    }
+                    prev_ok = true;
+                }
                 s->render_path = TDC_DIAG_RENDER_VULKAN;
             } else {
                 if (vreq.hw_release_ud != NULL) {
@@ -410,13 +614,20 @@ static void render_decoded_slot(TdcMediaSession *s,
                         cpu_src.format = TDC_DIAG_VIDEO_NV12;
                         cpu_src.data = s->fallback_nv12;
                         cpu_src.size = fb_sz;
+                        have_dma_in = false;
                         vreq.dmabuf_src = NULL;
                         vreq.hw_release_fn = NULL;
                         vreq.hw_release_ud = NULL;
                         vreq.cpu_src = &cpu_src;
                         if (tdc_vk_renderer_compose_ex(s->vk_renderer, &vreq)) {
                             out_ok = true;
-                            prev_ok = (ppix != NULL);
+                            if (ppix != NULL) {
+                                if (primary_bgra_dst != NULL && same_scaler
+                                    && pw == out_w && ph == out_h) {
+                                    memcpy(ppix, primary_bgra_dst, pbytes);
+                                }
+                                prev_ok = true;
+                            }
                             s->render_path = TDC_DIAG_RENDER_VULKAN;
                         }
                     }
@@ -428,97 +639,144 @@ static void render_decoded_slot(TdcMediaSession *s,
     /* 3b. Deterministic CPU reference fallback when Vulkan is unavailable. */
     if (!out_ok) {
         s->render_path = TDC_DIAG_RENDER_CPU;
-        TdcCpuSourceFrame src = {
-            .width = slot->width,
-            .height = slot->height,
-            .format = slot->format,
-            .data = slot->data,
-            .size = slot->size,
-        };
-        if (src.data == NULL && slot->hw_frame != NULL) {
+        if (cpu_src.data == NULL && slot->hw_frame != NULL) {
             size_t fb_sz = 0u;
             if (tdc_hw_frame_transfer_cpu_nv12(slot->hw_frame,
                                                &s->fallback_nv12,
                                                &s->fallback_nv12_cap,
                                                &fb_sz)) {
-                src.format = TDC_DIAG_VIDEO_NV12;
-                src.data = s->fallback_nv12;
-                src.size = fb_sz;
+                cpu_src.format = TDC_DIAG_VIDEO_NV12;
+                cpu_src.data = s->fallback_nv12;
+                cpu_src.size = fb_sz;
             }
         }
         if (want_preview && ppix == NULL && pbytes > 0u) {
             ppix = (uint8_t *)malloc(pbytes);
         }
-        size_t bgra_bytes = (size_t)out_w * (size_t)out_h * 4u;
-        if (s->out_bgra_cap < bgra_bytes) {
-            uint8_t *nb = (uint8_t *)realloc(s->out_bgra, bgra_bytes);
+        if (s->out_bgra_cap < primary_bgra_bytes) {
+            uint8_t *nb = (uint8_t *)realloc(s->out_bgra, primary_bgra_bytes);
             if (nb != NULL) {
                 s->out_bgra = nb;
-                s->out_bgra_cap = bgra_bytes;
+                s->out_bgra_cap = primary_bgra_bytes;
             }
         }
-        if (src.data != NULL && s->out_bgra != NULL && s->out_bgra_cap >= bgra_bytes) {
-            if (need_nv12) {
-                out_ok = tdc_cpu_compose_output(&src, &comp, out_w, out_h, TDC_SLATE_FMT_NV12,
+        if (cpu_src.data != NULL && s->out_bgra != NULL && s->out_bgra_cap >= primary_bgra_bytes) {
+            if (primary_nv12_dst != NULL) {
+                out_ok = tdc_cpu_compose_output(&cpu_src, &comp, out_w, out_h, TDC_SLATE_FMT_NV12,
                                                 s->out_bgra, s->out_bgra_cap,
-                                                s->out_nv12, s->out_nv12_cap);
+                                                primary_nv12_dst, primary_nv12_cap);
             } else {
-                out_ok = tdc_cpu_compose_bgra(&src, &comp, TDC_COMPOSITION_OUTPUT,
+                out_ok = tdc_cpu_compose_bgra(&cpu_src, &comp, TDC_COMPOSITION_OUTPUT,
                                               out_w, out_h, s->out_bgra, s->out_bgra_cap);
+            }
+            if (out_ok && primary_bgra_dst != NULL) {
+                memcpy(primary_bgra_dst, s->out_bgra, primary_bgra_bytes);
             }
             if (out_ok && ppix != NULL) {
                 if (same_scaler && pw == out_w && ph == out_h) {
                     memcpy(ppix, s->out_bgra, pbytes);
                     prev_ok = true;
                 } else {
-                    prev_ok = tdc_cpu_compose_bgra(&src, &comp, TDC_COMPOSITION_PREVIEW,
+                    prev_ok = tdc_cpu_compose_bgra(&cpu_src, &comp, TDC_COMPOSITION_PREVIEW,
                                                    pw, ph, ppix, pbytes);
                 }
             }
         }
     }
 
-    /* 3c. Smooth cadence pacing (only remaining slack after GPU work).
-     * Never wake early just because more burst frames arrived: draining burst
-     * frames at steady source PTS intervals is what eliminates Wi-Fi stutter! */
-    if (s->plan.start_options.pacing == TDC_PACING_SMOOTH && s->cancel_flag == 0) {
-        uint64_t post_render_us = tdc_clock_monotonic_ns() / 1000ULL;
-        uint64_t pace_us = target_us;
+    /* If PipeWire negotiated I420, deinterleave NV12 -> planar I420 into PipeWire slot
+     * BEFORE the pacing wait so conversion latency is absorbed into the cushion. */
+    if (out_ok && pw_active && pw_fmt == TDC_SLATE_FMT_I420
+        && pw_slot_ptr != NULL && primary_nv12_dst != NULL) {
+        nv12_to_i420(primary_nv12_dst, pw_slot_ptr, pw_w, pw_h);
+    }
 
-        /* When draining a burst before av_clock's cushion finishes ramping up,
-         * enforce smooth catchup spacing (~85% of source interval) rather than
-         * dumping frames back-to-back in 2 ms! */
-        if (s->last_publish_us != 0u && queued_behind > 0u) {
-            uint64_t min_step = (uint64_t)(frame_dt_us * ((queued_behind >= 8u) ? 0.78 : 0.88));
-            uint64_t max_step = (uint64_t)(frame_dt_us * 1.15);
-            if (pace_us < s->last_publish_us + min_step) {
-                pace_us = s->last_publish_us + min_step;
-            } else if (queued_behind >= 9u && pace_us > s->last_publish_us + max_step) {
-                pace_us = s->last_publish_us + max_step;
-            }
-        }
-
-        if (pace_us > post_render_us + 400ULL) {
-            uint64_t max_wait = (uint64_t)fmax(frame_dt_us * 1.5, 50000.0);
-            uint64_t capped_us = (pace_us > post_render_us + max_wait)
-                                     ? (post_render_us + max_wait)
-                                     : pace_us;
-            struct timespec abs_ts;
-            abs_ts.tv_sec = (time_t)(capped_us / 1000000ULL);
-            abs_ts.tv_nsec = (long)((capped_us % 1000000ULL) * 1000ULL);
-
-            pthread_mutex_lock(&s->frame_mu);
-            while (!s->render_stop && s->cancel_flag == 0) {
-                int rc = pthread_cond_timedwait(&s->frame_cond, &s->frame_mu, &abs_ts);
-                if (rc == ETIMEDOUT) {
-                    break;
+    /* Rare dual-resolution case: PipeWire consumer negotiated a different resolution
+     * than V4L2. Render V4L2's exact resolution into its MMAP buffer before pacing. */
+    bool v4l2_sec_ok = false;
+    size_t v4l2_nv12_bytes = v4l2_diff_size
+                                 ? tdc_slate_buffer_size(v4l2_w, v4l2_h, TDC_SLATE_FMT_NV12)
+                                 : 0u;
+    if (out_ok && v4l2_diff_size && v4l2_nv12_bytes > 0u) {
+        uint8_t *sec_dst = NULL;
+        size_t sec_cap = 0u;
+        v4l2_mmap_ptr = tdc_v4l2_sink_begin_frame(s->deps.v4l2_sink,
+                                                  &v4l2_mmap_size, &v4l2_mmap_fmt);
+        if (v4l2_mmap_ptr != NULL && v4l2_mmap_fmt == TDC_SLATE_FMT_NV12
+            && v4l2_mmap_size >= v4l2_nv12_bytes) {
+            sec_dst = v4l2_mmap_ptr;
+            sec_cap = v4l2_mmap_size;
+            v4l2_direct_secondary = true;
+        } else {
+            if (s->out_nv12_cap < v4l2_nv12_bytes) {
+                uint8_t *nb = (uint8_t *)realloc(s->out_nv12, v4l2_nv12_bytes);
+                if (nb != NULL) {
+                    s->out_nv12 = nb;
+                    s->out_nv12_cap = v4l2_nv12_bytes;
                 }
             }
-            pthread_mutex_unlock(&s->frame_mu);
+            if (s->out_nv12 != NULL && s->out_nv12_cap >= v4l2_nv12_bytes) {
+                sec_dst = s->out_nv12;
+                sec_cap = s->out_nv12_cap;
+            }
+        }
+        if (sec_dst != NULL) {
+            if (vk_ready && (have_dma_in || cpu_src.data != NULL)) {
+                TdcVkComposeRequest sreq;
+                memset(&sreq, 0, sizeof(sreq));
+                if (have_dma_in) {
+                    sreq.dmabuf_src = &dma_in;
+                    sreq.hw_release_fn = tdc_hw_frame_unref;
+                    sreq.hw_release_ud = tdc_hw_frame_ref(slot->hw_frame);
+                } else {
+                    sreq.cpu_src = &cpu_src;
+                }
+                sreq.comp = &comp;
+                sreq.primary_target = TDC_COMPOSITION_OUTPUT;
+                sreq.out_width = v4l2_w;
+                sreq.out_height = v4l2_h;
+                sreq.out_nv12 = sec_dst;
+                sreq.out_nv12_cap = sec_cap;
+                v4l2_sec_ok = tdc_vk_renderer_compose_ex(s->vk_renderer, &sreq);
+                if (!v4l2_sec_ok && sreq.hw_release_ud != NULL) {
+                    tdc_hw_frame_unref(sreq.hw_release_ud);
+                }
+            }
+            if (!v4l2_sec_ok && cpu_src.data != NULL) {
+                size_t sb_bytes = (size_t)v4l2_w * (size_t)v4l2_h * 4u;
+                if (s->out_bgra_cap < sb_bytes) {
+                    uint8_t *nb = (uint8_t *)realloc(s->out_bgra, sb_bytes);
+                    if (nb != NULL) {
+                        s->out_bgra = nb;
+                        s->out_bgra_cap = sb_bytes;
+                    }
+                }
+                if (s->out_bgra != NULL && s->out_bgra_cap >= sb_bytes) {
+                    v4l2_sec_ok = tdc_cpu_compose_output(&cpu_src, &comp, v4l2_w, v4l2_h,
+                                                         TDC_SLATE_FMT_NV12,
+                                                         s->out_bgra, s->out_bgra_cap,
+                                                         sec_dst, sec_cap);
+                }
+            }
+        }
+        if (!v4l2_sec_ok && v4l2_direct_secondary) {
+            tdc_v4l2_sink_abort_frame(s->deps.v4l2_sink);
+            v4l2_direct_secondary = false;
         }
     }
 
+    if (!out_ok && v4l2_direct_primary) {
+        tdc_v4l2_sink_abort_frame(s->deps.v4l2_sink);
+        v4l2_direct_primary = false;
+    }
+
+    /* 3c. Smooth cadence pacing (only remaining slack after GPU work). */
+    pace_smooth_wait(s, target_us, frame_dt_us, queued_behind);
+
     if (s->cancel_flag != 0) {
+        if (v4l2_direct_primary || v4l2_direct_secondary) {
+            tdc_v4l2_sink_abort_frame(s->deps.v4l2_sink);
+        }
         if (prev_is_dmabuf && prev_dma.release_ctx != NULL) {
             tdc_vk_dmabuf_preview_release(prev_dma.release_ctx);
         }
@@ -526,27 +784,43 @@ static void render_decoded_slot(TdcMediaSession *s,
         return;
     }
 
-    uint64_t pub_us = tdc_clock_monotonic_ns() / 1000ULL;
+    uint64_t pub_ns = tdc_clock_monotonic_ns();
+    uint64_t pub_us = pub_ns / 1000ULL;
     s->last_publish_us = pub_us;
 
-    if (out_ok && need_nv12) {
-        if (s->deps.outputs != NULL) {
+    /* 3d. Publish to virtual camera outputs immediately at the exact paced instant! */
+    if (out_ok) {
+        if (pw_active && pw_slot_ptr != NULL && pw_slot_idx != UINT32_MAX) {
             tdc_outputs_set_video_gate(s->deps.outputs,
                                        s->plan.token.session_gen,
                                        slot->video_epoch,
                                        TDC_VIDEO_CONTENT_LIVE_FRAME);
-            (void)tdc_outputs_publish_video_frame(s->deps.outputs,
-                                                  s->out_nv12, nv12_bytes,
-                                                  out_w, out_h,
-                                                  TDC_SLATE_FMT_NV12,
-                                                  s->plan.token.session_gen,
-                                                  slot->video_epoch,
-                                                  s->video_seq);
+            (void)tdc_outputs_commit_video_slot(s->deps.outputs,
+                                                pw_slot_idx,
+                                                pw_bytes,
+                                                pw_w, pw_h, pw_fmt,
+                                                s->plan.token.session_gen,
+                                                slot->video_epoch,
+                                                s->video_seq,
+                                                pub_ns);
         }
-        if (s->deps.v4l2_sink != NULL) {
-            (void)tdc_v4l2_sink_write_frame(s->deps.v4l2_sink,
-                                            s->out_nv12, nv12_bytes,
-                                            TDC_SLATE_FMT_NV12);
+        if (v4l2_active) {
+            TdcError verr = TDC_ERR_INVALID_STATE;
+            if (v4l2_direct_primary || v4l2_direct_secondary) {
+                verr = tdc_v4l2_sink_commit_frame(s->deps.v4l2_sink, pub_ns);
+            } else if (v4l2_diff_size && v4l2_sec_ok && s->out_nv12 != NULL) {
+                verr = tdc_v4l2_sink_write_frame_ts(s->deps.v4l2_sink,
+                                                    s->out_nv12, v4l2_nv12_bytes,
+                                                    TDC_SLATE_FMT_NV12, pub_ns);
+            } else if (!v4l2_diff_size && primary_nv12_dst != NULL) {
+                verr = tdc_v4l2_sink_write_frame_ts(s->deps.v4l2_sink,
+                                                    primary_nv12_dst, primary_nv12_bytes,
+                                                    TDC_SLATE_FMT_NV12, pub_ns);
+            }
+            if (verr == TDC_OK && !s->v4l2_streaming_reported) {
+                s->v4l2_streaming_reported = true;
+                emit_v4l2_report(s);
+            }
         }
     }
 

@@ -93,6 +93,7 @@ static TdcLinuxBackend *as_linux(TdcBackend *b)
 static void check_qr_wait_on_main(TdcLinuxBackend *b);
 static void trigger_bg_discovery_poll(TdcLinuxBackend *b);
 static void trigger_bg_devices_poll(TdcLinuxBackend *b);
+static void close_v4l2_sink_and_notify(TdcLinuxBackend *b);
 
 static gboolean deliver_event_on_main(gpointer data)
 {
@@ -174,10 +175,7 @@ static gboolean deliver_event_on_main(gpointer data)
             if (!keep_session) {
                 tdc_media_session_stop_and_destroy(b->session);
                 b->session = NULL;
-                if (b->v4l2_sink != NULL) {
-                    tdc_v4l2_sink_close(b->v4l2_sink);
-                    b->v4l2_sink = NULL;
-                }
+                close_v4l2_sink_and_notify(b);
             }
         }
 
@@ -1187,6 +1185,88 @@ static void linux_set_event_sink(TdcBackend *backend,
     b->sink_user_data = user_data;
 }
 
+static void emit_v4l2_state(TdcLinuxBackend *b, const TdcV4l2Report *rep)
+{
+    if (b == NULL || rep == NULL) {
+        return;
+    }
+    TdcEvent vev;
+    memset(&vev, 0, sizeof(vev));
+    vev.kind = TDC_EVENT_V4L2_CHANGED;
+    vev.origin = TDC_ORIGIN_V4L2;
+    vev.token.kind = TDC_OP_V4L2;
+    vev.token.operation_rev = UINT64_C(1);
+    vev.error = rep->error;
+    vev.data.v4l2 = *rep;
+    emit_event_async(b, &vev);
+}
+
+static void close_v4l2_sink_and_notify(TdcLinuxBackend *b)
+{
+    if (b == NULL || b->v4l2_sink == NULL) {
+        return;
+    }
+    tdc_v4l2_sink_close(b->v4l2_sink);
+    b->v4l2_sink = NULL;
+
+    TdcV4l2Report rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.state = TDC_V4L2_DISABLED;
+    rep.error = TDC_OK;
+    emit_v4l2_state(b, &rep);
+}
+
+static TdcV4l2Sink *open_v4l2_sink_auto(const char *preferred_dev,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        uint32_t fps,
+                                        TdcV4l2Report *out_rep)
+{
+    TdcV4l2Report rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.state = TDC_V4L2_UNAVAILABLE;
+
+    TdcV4l2Sink *sink = NULL;
+    if (preferred_dev != NULL && preferred_dev[0] != '\0') {
+        sink = tdc_v4l2_sink_open_ex(preferred_dev, width, height, fps, &rep);
+        if (sink != NULL) {
+            if (out_rep != NULL) *out_rep = rep;
+            return sink;
+        }
+    }
+
+    /* If configured path is unavailable (e.g., loopback loaded on another /dev/videoN),
+     * auto-discover an available writable v4l2loopback node (preferring TuxDroid Camera). */
+    if (rep.state == TDC_V4L2_UNAVAILABLE) {
+        TdcV4l2Inventory inv;
+        if (tdc_v4l2_probe_inventory(&inv) == TDC_OK && inv.count > 0u) {
+            for (int pass = 0; pass < 2 && sink == NULL; ++pass) {
+                for (size_t i = 0u; i < inv.count; ++i) {
+                    const TdcV4l2DeviceInfo *d = &inv.devices[i];
+                    if (!d->writable || d->busy) {
+                        continue;
+                    }
+                    bool is_tux = (strstr(d->card_label, "TuxDroid") != NULL);
+                    if ((pass == 0 && !is_tux) || (pass == 1 && is_tux)) {
+                        continue;
+                    }
+                    TdcV4l2Report try_rep;
+                    sink = tdc_v4l2_sink_open_ex(d->path, width, height, fps, &try_rep);
+                    if (sink != NULL) {
+                        rep = try_rep;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (out_rep != NULL) {
+        *out_rep = rep;
+    }
+    return sink;
+}
+
 static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
 {
     TdcLinuxBackend *b = as_linux(backend);
@@ -1223,10 +1303,7 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
             tdc_media_session_stop_and_destroy(b->session);
             b->session = NULL;
         }
-        if (b->v4l2_sink != NULL) {
-            tdc_v4l2_sink_close(b->v4l2_sink);
-            b->v4l2_sink = NULL;
-        }
+        close_v4l2_sink_and_notify(b);
         TdcEvent sev;
         memset(&sev, 0, sizeof(sev));
         sev.kind = TDC_EVENT_SESSION_STOPPED;
@@ -1255,19 +1332,15 @@ static TdcError linux_submit(TdcBackend *backend, const TdcRequest *request)
         uint32_t out_h = (plan->start_options.preferred_output.height >= 16u)
                              ? plan->start_options.preferred_output.height
                              : 720u;
+        uint32_t out_fps = (plan->start_options.preferred_output.fps >= 1u)
+                               ? plan->start_options.preferred_output.fps
+                               : 30u;
 
-        if (plan->start_options.v4l2_enabled && plan->start_options.v4l2_device[0] != '\0') {
+        if (plan->start_options.v4l2_enabled) {
             TdcV4l2Report vrep;
-            b->v4l2_sink = tdc_v4l2_sink_open(plan->start_options.v4l2_device, out_w, out_h, &vrep);
-            TdcEvent vev;
-            memset(&vev, 0, sizeof(vev));
-            vev.kind = TDC_EVENT_V4L2_CHANGED;
-            vev.origin = TDC_ORIGIN_V4L2;
-            vev.token.kind = TDC_OP_V4L2;
-            vev.token.operation_rev = UINT64_C(1);
-            vev.error = vrep.error;
-            vev.data.v4l2 = vrep;
-            emit_event_async(b, &vev);
+            b->v4l2_sink = open_v4l2_sink_auto(plan->start_options.v4l2_device,
+                                               out_w, out_h, out_fps, &vrep);
+            emit_v4l2_state(b, &vrep);
         }
 
         TdcGeneration init_video_epoch = UINT64_C(1);
@@ -1477,10 +1550,7 @@ static void linux_cancel(TdcBackend *backend, TdcOperationToken token)
             tdc_media_session_stop_and_destroy(b->session);
             b->session = NULL;
         }
-        if (b->v4l2_sink != NULL) {
-            tdc_v4l2_sink_close(b->v4l2_sink);
-            b->v4l2_sink = NULL;
-        }
+        close_v4l2_sink_and_notify(b);
     }
 }
 

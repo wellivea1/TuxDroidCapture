@@ -202,18 +202,51 @@ bool tdc_outputs_camera_streaming(const TdcOutputManager *mgr)
     return atomic_load_explicit(&mgr->camera.streaming, memory_order_acquire);
 }
 
-bool tdc_outputs_publish_video_frame(TdcOutputManager *mgr,
-                                     const uint8_t *pixels,
-                                     size_t size,
-                                     uint32_t width,
-                                     uint32_t height,
-                                     TdcSlateFormat fmt,
-                                     TdcGeneration session_gen,
-                                     TdcGeneration video_epoch,
-                                     uint64_t sequence)
+bool tdc_outputs_get_camera_format(const TdcOutputManager *mgr,
+                                   uint32_t *out_width,
+                                   uint32_t *out_height,
+                                   TdcSlateFormat *out_fmt,
+                                   uint32_t *out_fps_num,
+                                   uint32_t *out_fps_den)
 {
-    if (mgr == NULL || pixels == NULL || size == 0u) {
+    if (mgr == NULL) {
         return false;
+    }
+    const TdcPwCamera *cam = &mgr->camera;
+    for (uint32_t tries = 0u; tries < 8u; ++tries) {
+        uint32_t s0 = atomic_load_explicit(&cam->neg_seq, memory_order_acquire);
+        if ((s0 & 1u) != 0u) {
+            continue;
+        }
+        uint32_t has = atomic_load_explicit(&cam->neg_has_format, memory_order_relaxed);
+        uint32_t w = atomic_load_explicit(&cam->neg_width, memory_order_relaxed);
+        uint32_t h = atomic_load_explicit(&cam->neg_height, memory_order_relaxed);
+        uint32_t f = atomic_load_explicit(&cam->neg_slate_fmt, memory_order_relaxed);
+        uint32_t fn = atomic_load_explicit(&cam->neg_fps_num, memory_order_relaxed);
+        uint32_t fd = atomic_load_explicit(&cam->neg_fps_den, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint32_t s1 = atomic_load_explicit(&cam->neg_seq, memory_order_acquire);
+        if (s0 == s1) {
+            if (has == 0u || w < 2u || h < 2u) {
+                return false;
+            }
+            if (out_width != NULL) *out_width = w;
+            if (out_height != NULL) *out_height = h;
+            if (out_fmt != NULL) *out_fmt = (TdcSlateFormat)f;
+            if (out_fps_num != NULL) *out_fps_num = fn;
+            if (out_fps_den != NULL) *out_fps_den = fd;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint8_t *tdc_outputs_begin_video_slot(TdcOutputManager *mgr,
+                                      size_t size,
+                                      uint32_t *out_slot_idx)
+{
+    if (mgr == NULL || size == 0u || out_slot_idx == NULL) {
+        return NULL;
     }
     TdcPwCamera *cam = &mgr->camera;
     uint32_t pub = atomic_load_explicit(&cam->published_slot, memory_order_acquire);
@@ -233,12 +266,34 @@ bool tdc_outputs_publish_video_frame(TdcOutputManager *mgr,
     if (slot->capacity < size) {
         uint8_t *buf = (uint8_t *)realloc(slot->pixels, size);
         if (buf == NULL) {
-            return false;
+            return NULL;
         }
         slot->pixels = buf;
         slot->capacity = size;
     }
-    memcpy(slot->pixels, pixels, size);
+    *out_slot_idx = pick;
+    return slot->pixels;
+}
+
+bool tdc_outputs_commit_video_slot(TdcOutputManager *mgr,
+                                   uint32_t slot_idx,
+                                   size_t size,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   TdcSlateFormat fmt,
+                                   TdcGeneration session_gen,
+                                   TdcGeneration video_epoch,
+                                   uint64_t sequence,
+                                   uint64_t pts_ns)
+{
+    if (mgr == NULL || slot_idx >= TDC_PW_VIDEO_SLOTS || size == 0u) {
+        return false;
+    }
+    TdcPwCamera *cam = &mgr->camera;
+    TdcPwVideoSlot *slot = &cam->slots[slot_idx];
+    if (slot->pixels == NULL || slot->capacity < size) {
+        return false;
+    }
     slot->size = size;
     slot->width = width;
     slot->height = height;
@@ -246,13 +301,38 @@ bool tdc_outputs_publish_video_frame(TdcOutputManager *mgr,
     slot->session_gen = session_gen;
     slot->video_epoch = video_epoch;
     slot->sequence = sequence;
+    slot->pts_ns = (pts_ns != 0u) ? pts_ns : tdc_clock_monotonic_ns();
 
-    atomic_store_explicit(&cam->published_slot, pick, memory_order_release);
+    atomic_store_explicit(&cam->published_slot, slot_idx, memory_order_release);
     if (atomic_load_explicit(&cam->streaming, memory_order_acquire)
         && cam->frame_event != NULL && mgr->loop != NULL) {
         (void)pw_loop_signal_event(pw_thread_loop_get_loop(mgr->loop), cam->frame_event);
     }
     return true;
+}
+
+bool tdc_outputs_publish_video_frame(TdcOutputManager *mgr,
+                                     const uint8_t *pixels,
+                                     size_t size,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     TdcSlateFormat fmt,
+                                     TdcGeneration session_gen,
+                                     TdcGeneration video_epoch,
+                                     uint64_t sequence)
+{
+    if (mgr == NULL || pixels == NULL || size == 0u) {
+        return false;
+    }
+    uint32_t slot_idx = 0u;
+    uint8_t *dst = tdc_outputs_begin_video_slot(mgr, size, &slot_idx);
+    if (dst == NULL) {
+        return false;
+    }
+    memcpy(dst, pixels, size);
+    return tdc_outputs_commit_video_slot(mgr, slot_idx, size, width, height, fmt,
+                                         session_gen, video_epoch, sequence,
+                                         tdc_clock_monotonic_ns());
 }
 
 uint32_t tdc_outputs_push_audio_pcm(TdcOutputManager *mgr,

@@ -158,6 +158,7 @@ void tdc_config_defaults(TdcConfig *out_config)
     out_config->session.auto_select = true;
     out_config->session.select_after_connect = true;
     out_config->session.bounded_reconnect = true;
+    out_config->outputs.v4l2_enabled = true;
     memcpy(out_config->outputs.v4l2_device, "/dev/video10",
            sizeof("/dev/video10"));
 }

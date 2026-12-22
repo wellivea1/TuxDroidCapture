@@ -6,6 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void dummy_hw_release(void *ud)
+{
+    int *called = (int *)ud;
+    if (called != NULL) {
+        (*called)++;
+    }
+}
+
 static void verify_gpu_4scalers_and_transforms(TdcVkRenderer *vk)
 {
     /* Synthetic 128x64 NV12 frame: left half bright (Y=220), right half dark (Y=40). */
@@ -137,6 +145,22 @@ static void verify_gpu_4scalers_and_transforms(TdcVkRenderer *vk)
         assert(pout.release_ctx != NULL);
         tdc_vk_dmabuf_preview_release(pout.release_ctx);
         puts("Vulkan GPU zero-copy DMA-BUF preview export + SYNC_FD: OK");
+    }
+
+    /* Regression guard: no-op compose_ex with hw_release_fn MUST release hw_release_ud. */
+    {
+        int released = 0;
+        TdcComposition noop_comp;
+        tdc_composition_defaults(&noop_comp);
+        TdcVkComposeRequest noop_req;
+        memset(&noop_req, 0, sizeof(noop_req));
+        noop_req.cpu_src = &src;
+        noop_req.comp = &noop_comp;
+        noop_req.primary_target = TDC_COMPOSITION_OUTPUT;
+        noop_req.hw_release_fn = dummy_hw_release;
+        noop_req.hw_release_ud = &released;
+        assert(tdc_vk_renderer_compose_ex(vk, &noop_req));
+        assert(released == 1);
     }
 
     free(src_nv12);

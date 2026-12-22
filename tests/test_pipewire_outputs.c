@@ -125,6 +125,13 @@ int main(void)
     assert(vstats.last_luma_stddev > 1.0); /* Neutral slate text present, not solid black */
     uint64_t slate_hash = vstats.last_frame_hash;
 
+    /* Verify wait-free negotiated format query matches the receiver's format. */
+    uint32_t neg_w = 0u, neg_h = 0u, neg_fn = 0u, neg_fd = 0u;
+    TdcSlateFormat neg_fmt = TDC_SLATE_FMT_BGRA;
+    assert(tdc_outputs_get_camera_format(mgr, &neg_w, &neg_h, &neg_fmt, &neg_fn, &neg_fd));
+    assert(neg_w == vstats.width && neg_h == vstats.height && neg_fmt == TDC_SLATE_FMT_NV12);
+    assert(neg_fn == 30u && neg_fd == 1u);
+
     /* 4. Transition to Live synthetic frame with valid (session_gen=1, video_epoch=1). */
     size_t nv12_size = tdc_slate_buffer_size(vstats.width, vstats.height, TDC_SLATE_FMT_NV12);
     uint8_t *bars = (uint8_t *)malloc(nv12_size);

@@ -1935,6 +1935,9 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
     bool want_prev = want_prev_dmabuf || want_prev_cpu;
 
     if (!want_out_bgra && !want_out_nv12 && !want_prev) {
+        if (req->hw_release_fn != NULL) {
+            req->hw_release_fn(req->hw_release_ud);
+        }
         return true;
     }
     if (want_prev_dmabuf && !vk->can_export_dmabuf) {
@@ -2403,6 +2406,27 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
         return false;
     }
 
+    /* Pre-allocate the export lease + dup'd DMA-BUF FD BEFORE vkQueueSubmit()
+     * so we can never fail after transferring req->hw_release_ud ownership. */
+    TdcVkExportLease *pre_lease = NULL;
+    if (want_prev_dmabuf && export_idx >= 0) {
+        TdcVkExportSlot *es = &vk->export_slots[export_idx];
+        int dup_dma = dup_cloexec(es->dmabuf_fd);
+        if (dup_dma >= 0) {
+            pre_lease = (TdcVkExportLease *)calloc(1u, sizeof(*pre_lease));
+            if (pre_lease == NULL) {
+                close(dup_dma);
+            } else {
+                pre_lease->dmabuf_fd = dup_dma;
+                pre_lease->sync_fd = -1;
+            }
+        }
+        if (pre_lease == NULL) {
+            destroy_imported_nv12(vk->device, &imported);
+            return false;
+        }
+    }
+
     bool do_async_sync_fd = (!need_cpu_readback && want_prev_dmabuf
                              && vk->can_export_sync_fd && vk->export_fence != VK_NULL_HANDLE);
     VkFence submit_fence = do_async_sync_fd ? vk->export_fence : vk->fence;
@@ -2414,6 +2438,10 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
     si.commandBufferCount = 1u;
     si.pCommandBuffers = &cmd;
     if (vkQueueSubmit(vk->gfx_queue, 1u, &si, submit_fence) != VK_SUCCESS) {
+        if (pre_lease != NULL) {
+            if (pre_lease->dmabuf_fd >= 0) close(pre_lease->dmabuf_fd);
+            free(pre_lease);
+        }
         destroy_imported_nv12(vk->device, &imported);
         return false;
     }
@@ -2464,6 +2492,10 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
         }
     } else {
         if (vkWaitForFences(vk->device, 1u, &submit_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            if (pre_lease != NULL) {
+                if (pre_lease->dmabuf_fd >= 0) close(pre_lease->dmabuf_fd);
+                free(pre_lease);
+            }
             destroy_imported_nv12(vk->device, &imported);
             return false;
         }
@@ -2495,34 +2527,24 @@ bool tdc_vk_renderer_compose_ex(TdcVkRenderer *vk, const TdcVkComposeRequest *re
         }
     }
 
-    if (want_prev_dmabuf && export_idx >= 0) {
+    if (pre_lease != NULL && export_idx >= 0) {
         TdcVkExportSlot *es = &vk->export_slots[export_idx];
-        int dup_dma = dup_cloexec(es->dmabuf_fd);
-        TdcVkExportLease *lease = (dup_dma >= 0)
-                                      ? (TdcVkExportLease *)calloc(1u, sizeof(*lease))
-                                      : NULL;
-        if (lease == NULL) {
-            if (dup_dma >= 0) close(dup_dma);
-            if (gtk_sync_fd >= 0) close(gtk_sync_fd);
-            return false;
-        }
         atomic_fetch_add_explicit(&vk->export_pool->refs, 1u, memory_order_relaxed);
         atomic_store_explicit(&vk->export_pool->leased[export_idx], true, memory_order_release);
-        lease->pool = vk->export_pool;
-        lease->slot_idx = (uint32_t)export_idx;
-        lease->gen = es->gen;
-        lease->dmabuf_fd = dup_dma;
-        lease->sync_fd = gtk_sync_fd;
+        pre_lease->pool = vk->export_pool;
+        pre_lease->slot_idx = (uint32_t)export_idx;
+        pre_lease->gen = es->gen;
+        pre_lease->sync_fd = gtk_sync_fd;
 
         req->prev_dmabuf_out->width = es->res.width;
         req->prev_dmabuf_out->height = es->res.height;
         req->prev_dmabuf_out->drm_fourcc = TDC_DRM_FORMAT_ARGB8888;
         req->prev_dmabuf_out->drm_modifier = TDC_DRM_FORMAT_MOD_LIN;
-        req->prev_dmabuf_out->dmabuf_fd = dup_dma;
+        req->prev_dmabuf_out->dmabuf_fd = pre_lease->dmabuf_fd;
         req->prev_dmabuf_out->offset = es->offset;
         req->prev_dmabuf_out->stride = es->stride;
         req->prev_dmabuf_out->acquire_sync_fd = gtk_sync_fd;
-        req->prev_dmabuf_out->release_ctx = lease;
+        req->prev_dmabuf_out->release_ctx = pre_lease;
     }
 
     return true;

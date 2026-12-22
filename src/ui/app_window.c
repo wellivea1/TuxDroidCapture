@@ -1075,15 +1075,15 @@ static GtkWidget *build_outputs(TdcUiApp *app)
     gtk_widget_set_halign(v4l2_dot, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(v4l2_dot, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(v4l2_box, GTK_ALIGN_CENTER);
-    gtk_widget_set_margin_start(v4l2_box, 4);
+    gtk_widget_set_margin_start(v4l2_box, 12);
     gtk_box_append(GTK_BOX(v4l2_box), v4l2_dot);
     gtk_box_append(GTK_BOX(v4l2_box), v4l2_caption);
     gtk_box_append(GTK_BOX(v4l2_box), v4l2_status);
 
-    gtk_grid_attach(GTK_GRID(grid), v4l2_box, 0, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), v4l2_box, 3, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), GTK_WIDGET(shell->v4l2_name),
-                    1, 2, 1, 1);
-    gtk_grid_attach(GTK_GRID(grid), shell->v4l2_copy, 2, 2, 1, 1);
+                    4, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), shell->v4l2_copy, 5, 0, 1, 1);
 
     gtk_widget_set_visible(v4l2_box, FALSE);
     gtk_widget_set_visible(GTK_WIDGET(shell->v4l2_name), FALSE);

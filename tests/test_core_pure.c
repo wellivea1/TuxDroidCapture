@@ -110,6 +110,9 @@ static void test_config_toml_roundtrip_and_write_protect(void)
 {
     TdcConfig cfg;
     tdc_config_defaults(&cfg);
+    /* V4L2 virtual camera output must be enabled by default so video apps see TuxDroid Camera. */
+    assert(cfg.outputs.v4l2_enabled);
+    assert(strcmp(cfg.outputs.v4l2_device, "/dev/video10") == 0);
     cfg.appearance.color_scheme = TDC_COLOR_DARK;
     cfg.video.preferred_width = 1920u;
     cfg.video.preferred_height = 1080u;

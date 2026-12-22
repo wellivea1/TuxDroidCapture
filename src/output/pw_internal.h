@@ -14,7 +14,9 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #include <pipewire/pipewire.h>
+#include <spa/buffer/meta.h>
 #include <spa/param/audio/format-utils.h>
+#include <spa/param/latency-utils.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/param/props.h>
 #include <spa/pod/builder.h>
@@ -38,6 +40,7 @@ typedef struct TdcPwVideoSlot {
     TdcGeneration  session_gen;
     TdcGeneration  video_epoch;
     uint64_t       sequence;
+    uint64_t       pts_ns;
 } TdcPwVideoSlot;
 
 typedef struct TdcPwCamera {
@@ -63,6 +66,16 @@ typedef struct TdcPwCamera {
     TdcNodeId                node_id;
     TdcPwRegState            reg_state;
     TdcPwActivityState       act_state;
+    uint64_t                 meta_seq;
+
+    /* Lock-free seqlock mirror of negotiated format for render thread queries. */
+    _Atomic uint32_t         neg_seq;
+    _Atomic uint32_t         neg_has_format;
+    _Atomic uint32_t         neg_width;
+    _Atomic uint32_t         neg_height;
+    _Atomic uint32_t         neg_slate_fmt;
+    _Atomic uint32_t         neg_fps_num;
+    _Atomic uint32_t         neg_fps_den;
 
     /* Pre-rendered immutable slates (swapped only under pw_thread_loop lock
      * when stream format changes; read lock-free in RT on_process). */
@@ -136,6 +149,30 @@ void tdc_pw_mic_destroy(struct TdcOutputManager *mgr);
 
 /* Phase 2 / media-pipeline producer APIs (Agent A internal). */
 bool tdc_outputs_camera_streaming(const TdcOutputManager *mgr);
+
+/* Lock-free snapshot of the currently negotiated PipeWire camera format. */
+bool tdc_outputs_get_camera_format(const TdcOutputManager *mgr,
+                                   uint32_t *out_width,
+                                   uint32_t *out_height,
+                                   TdcSlateFormat *out_fmt,
+                                   uint32_t *out_fps_num,
+                                   uint32_t *out_fps_den);
+
+/* Zero-extra-copy slot handoff (single producer thread -> lock-free RT consumer). */
+uint8_t *tdc_outputs_begin_video_slot(TdcOutputManager *mgr,
+                                      size_t size,
+                                      uint32_t *out_slot_idx);
+
+bool tdc_outputs_commit_video_slot(TdcOutputManager *mgr,
+                                   uint32_t slot_idx,
+                                   size_t size,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   TdcSlateFormat fmt,
+                                   TdcGeneration session_gen,
+                                   TdcGeneration video_epoch,
+                                   uint64_t sequence,
+                                   uint64_t pts_ns);
 
 bool tdc_outputs_publish_video_frame(TdcOutputManager *mgr,
                                      const uint8_t *pixels,

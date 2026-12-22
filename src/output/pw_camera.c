@@ -7,6 +7,32 @@
 #include <string.h>
 #include <time.h>
 
+static void camera_publish_neg_format(TdcPwCamera *cam, bool has_fmt)
+{
+    uint32_t seq = atomic_load_explicit(&cam->neg_seq, memory_order_relaxed);
+    atomic_store_explicit(&cam->neg_seq, seq + 1u, memory_order_release);
+    atomic_store_explicit(&cam->neg_has_format, has_fmt ? 1u : 0u, memory_order_relaxed);
+    if (has_fmt) {
+        atomic_store_explicit(&cam->neg_width, cam->width, memory_order_relaxed);
+        atomic_store_explicit(&cam->neg_height, cam->height, memory_order_relaxed);
+        atomic_store_explicit(&cam->neg_slate_fmt, (uint32_t)cam->slate_fmt, memory_order_relaxed);
+        atomic_store_explicit(&cam->neg_fps_num, cam->fps_num, memory_order_relaxed);
+        atomic_store_explicit(&cam->neg_fps_den, cam->fps_den, memory_order_relaxed);
+    }
+    atomic_store_explicit(&cam->neg_seq, seq + 2u, memory_order_release);
+}
+
+static uint64_t camera_frame_period_ns(const TdcPwCamera *cam)
+{
+    uint32_t num = (cam->fps_num > 0u) ? cam->fps_num : TDC_PW_CAMERA_DEFAULT_FPS;
+    uint32_t den = (cam->fps_den > 0u) ? cam->fps_den : 1u;
+    uint64_t period_ns = ((uint64_t)den * 1000000000ULL) / (uint64_t)num;
+    if (period_ns < 4000000ULL) {
+        period_ns = 4000000ULL; /* cap at 250 Hz safety */
+    }
+    return period_ns;
+}
+
 static void camera_emit_state(TdcPwCamera *cam, TdcError err)
 {
     TdcPwNodeReport rep;
@@ -42,12 +68,7 @@ static void camera_update_timer_delay(TdcPwCamera *cam, bool enable, uint64_t in
     memset(&interval, 0, sizeof(interval));
 
     if (enable) {
-        uint32_t num = (cam->fps_num > 0u) ? cam->fps_num : TDC_PW_CAMERA_DEFAULT_FPS;
-        uint32_t den = (cam->fps_den > 0u) ? cam->fps_den : 1u;
-        uint64_t period_ns = ((uint64_t)den * 1000000000ULL) / (uint64_t)num;
-        if (period_ns < 4000000ULL) {
-            period_ns = 4000000ULL; /* cap at 250 Hz safety */
-        }
+        uint64_t period_ns = camera_frame_period_ns(cam);
         uint64_t first_ns = (initial_delay_ns > period_ns) ? initial_delay_ns : period_ns;
         value.tv_sec = (time_t)(first_ns / 1000000000ULL);
         value.tv_nsec = (long)(first_ns % 1000000000ULL);
@@ -62,7 +83,7 @@ static void camera_update_timer(TdcPwCamera *cam, bool enable)
     camera_update_timer_delay(cam, enable, 0u);
 }
 
-/* Phase-locked wakeup fired immediately by tdc_outputs_publish_video_frame()
+/* Phase-locked wakeup fired immediately by tdc_outputs_commit_video_slot()
  * so live frames trigger PipeWire processing with zero timer beat jitter. */
 static void on_camera_frame_event(void *userdata, uint64_t count)
 {
@@ -71,8 +92,14 @@ static void on_camera_frame_event(void *userdata, uint64_t count)
     if (cam->stream == NULL || cam->act_state != TDC_PW_ACTIVITY_STREAMING) {
         return;
     }
-    /* Push fallback slate/heartbeat timer out behind active live cadence (~55 ms). */
-    camera_update_timer_delay(cam, true, 55000000ULL);
+    /* Scale fallback heartbeat delay dynamically behind active live cadence
+     * (~2.5x frame interval, min 75 ms) so live frames never collide with timer ticks. */
+    uint64_t period_ns = camera_frame_period_ns(cam);
+    uint64_t fallback_ns = (period_ns * 5ULL) / 2ULL;
+    if (fallback_ns < 75000000ULL) {
+        fallback_ns = 75000000ULL;
+    }
+    camera_update_timer_delay(cam, true, fallback_ns);
     if (pw_stream_is_driving(cam->stream)) {
         pw_stream_trigger_process(cam->stream);
     }
@@ -109,6 +136,7 @@ static void on_camera_state_changed(void *userdata,
         cam->act_state = TDC_PW_ACTIVITY_IDLE;
         cam->node_id = TDC_NODE_ID_INVALID;
         cam->has_format = false;
+        camera_publish_neg_format(cam, false);
         camera_update_timer(cam, false);
         err = (error != NULL) ? TDC_ERR_PIPEWIRE : TDC_ERR_PIPEWIRE;
         break;
@@ -117,6 +145,7 @@ static void on_camera_state_changed(void *userdata,
         cam->act_state = TDC_PW_ACTIVITY_IDLE;
         cam->node_id = TDC_NODE_ID_INVALID;
         cam->has_format = false;
+        camera_publish_neg_format(cam, false);
         camera_update_timer(cam, false);
         break;
     case PW_STREAM_STATE_CONNECTING:
@@ -240,23 +269,39 @@ static void on_camera_param_changed(void *userdata, uint32_t id, const struct sp
     cam->fps_den = (info.framerate.denom > 0u) ? info.framerate.denom : 1u;
     cam->has_format = true;
     cam->negotiated_format_gen++;
+    camera_publish_neg_format(cam, true);
 
     uint8_t buffer[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
-    const struct spa_pod *params[1];
+    const struct spa_pod *params[3];
+    struct spa_latency_info lat;
+    memset(&lat, 0, sizeof(lat));
+    lat.direction = SPA_DIRECTION_OUTPUT;
+    lat.min_ns = 0;
+    lat.max_ns = (int64_t)camera_frame_period_ns(cam);
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
+    /* Default 2 buffers (range 2..4) prevents 4-8 frame downstream queue lag. */
     params[0] = (const struct spa_pod *)spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-        SPA_PARAM_BUFFERS_buffers,  SPA_POD_CHOICE_RANGE_Int(4, 2, 8),
+        SPA_PARAM_BUFFERS_buffers,  SPA_POD_CHOICE_RANGE_Int(2, 2, 4),
         SPA_PARAM_BUFFERS_blocks,   SPA_POD_Int(1),
         SPA_PARAM_BUFFERS_size,     SPA_POD_Int((int32_t)frame_bytes),
         SPA_PARAM_BUFFERS_stride,   SPA_POD_Int((int32_t)stride),
         SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_MemFd));
+
+    params[1] = (const struct spa_pod *)spa_pod_builder_add_object(
+        &b,
+        SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+        SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
+        SPA_PARAM_META_size, SPA_POD_Int((int32_t)sizeof(struct spa_meta_header)));
+
+    params[2] = spa_latency_build(&b, SPA_PARAM_Latency, &lat);
 #pragma GCC diagnostic pop
 
-    pw_stream_update_params(cam->stream, params, 1u);
+    pw_stream_update_params(cam->stream, params, 3u);
     if (cam->act_state == TDC_PW_ACTIVITY_STREAMING) {
         camera_update_timer(cam, true);
     }
@@ -290,6 +335,7 @@ static void on_camera_process(void *userdata)
     TdcGeneration req_epoch = atomic_load_explicit(&cam->gate_video_epoch, memory_order_acquire);
 
     bool wrote_live = false;
+    uint64_t frame_pts_ns = 0u;
     if (content_state == (uint32_t)TDC_VIDEO_CONTENT_LIVE_FRAME) {
         uint32_t idx = atomic_load_explicit(&cam->published_slot, memory_order_acquire);
         if (idx < TDC_PW_VIDEO_SLOTS) {
@@ -306,6 +352,7 @@ static void on_camera_process(void *userdata)
                     && slot->session_gen == req_session
                     && slot->video_epoch == req_epoch) {
                     memcpy(dst, slot->pixels, cam->frame_bytes);
+                    frame_pts_ns = slot->pts_ns;
                     wrote_live = true;
                 }
             }
@@ -327,9 +374,27 @@ static void on_camera_process(void *userdata)
         atomic_fetch_add_explicit(&cam->live_published, 1u, memory_order_relaxed);
     }
 
+    if (frame_pts_ns == 0u) {
+        frame_pts_ns = tdc_clock_monotonic_ns();
+    }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+    struct spa_meta_header *hdr =
+        (struct spa_meta_header *)spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*hdr));
+#pragma GCC diagnostic pop
+    if (hdr != NULL) {
+        hdr->flags = 0u;
+        hdr->offset = 0u;
+        hdr->pts = (int64_t)frame_pts_ns;
+        hdr->dts_offset = 0;
+        hdr->seq = ++cam->meta_seq;
+    }
+
     buf->datas[0].chunk->offset = 0u;
     buf->datas[0].chunk->stride = (int32_t)cam->stride;
     buf->datas[0].chunk->size = (uint32_t)cam->frame_bytes;
+    buf->datas[0].chunk->flags = SPA_CHUNK_FLAG_NONE;
     atomic_fetch_add_explicit(&cam->frames_published, 1u, memory_order_relaxed);
 
     pw_stream_queue_buffer(cam->stream, b);
@@ -342,8 +407,59 @@ static const struct pw_stream_events g_camera_events = {
     .process = on_camera_process,
 };
 
-static const struct spa_pod *build_camera_enum_format(struct spa_pod_builder *b,
-                                                      TdcPreferredOutputFormat pref)
+static const struct spa_pod *add_discrete_enum_format(struct spa_pod_builder *b,
+                                                      uint32_t width,
+                                                      uint32_t height,
+                                                      uint32_t def_fps)
+{
+    struct spa_rectangle sz = SPA_RECTANGLE(width, height);
+    struct spa_fraction f_def = SPA_FRACTION(def_fps, 1);
+    static const uint32_t std_fps[] = { 30u, 60u, 24u, 15u };
+    struct spa_fraction fps_vals[6];
+    uint32_t n_fps = 0u;
+    fps_vals[n_fps++] = f_def; /* default */
+    fps_vals[n_fps++] = f_def; /* first enum choice */
+    for (size_t i = 0u; i < sizeof(std_fps) / sizeof(std_fps[0]); ++i) {
+        if (std_fps[i] != def_fps && n_fps < 6u) {
+            fps_vals[n_fps++] = SPA_FRACTION(std_fps[i], 1);
+        }
+    }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+    struct spa_pod_frame obj_f;
+    struct spa_pod_frame ch_f;
+    spa_pod_builder_push_object(b, &obj_f, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+    spa_pod_builder_add(b,
+        SPA_FORMAT_mediaType,      SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype,   SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format,   SPA_POD_CHOICE_ENUM_Id(5,
+                                                          SPA_VIDEO_FORMAT_NV12,
+                                                          SPA_VIDEO_FORMAT_NV12,
+                                                          SPA_VIDEO_FORMAT_I420,
+                                                          SPA_VIDEO_FORMAT_BGRA,
+                                                          SPA_VIDEO_FORMAT_BGRx),
+        SPA_FORMAT_VIDEO_size,     SPA_POD_Rectangle(&sz),
+        0);
+    spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_framerate, 0);
+    spa_pod_builder_push_choice(b, &ch_f, SPA_CHOICE_Enum, 0);
+    for (uint32_t i = 0u; i < n_fps; ++i) {
+        spa_pod_builder_fraction(b, fps_vals[i].num, fps_vals[i].denom);
+    }
+    spa_pod_builder_pop(b, &ch_f);
+    spa_pod_builder_add(b,
+        SPA_FORMAT_VIDEO_colorMatrix,      SPA_POD_Id(SPA_VIDEO_COLOR_MATRIX_BT709),
+        SPA_FORMAT_VIDEO_transferFunction, SPA_POD_Id(SPA_VIDEO_TRANSFER_BT709),
+        SPA_FORMAT_VIDEO_colorPrimaries,   SPA_POD_Id(SPA_VIDEO_COLOR_PRIMARIES_BT709),
+        0);
+    return (const struct spa_pod *)spa_pod_builder_pop(b, &obj_f);
+#pragma GCC diagnostic pop
+}
+
+static uint32_t build_camera_enum_formats(struct spa_pod_builder *b,
+                                          TdcPreferredOutputFormat pref,
+                                          const struct spa_pod **out_params,
+                                          uint32_t max_params)
 {
     uint32_t def_w = (pref.width >= 320u && pref.width <= 3840u)
                          ? (pref.width & ~1u)
@@ -355,29 +471,57 @@ static const struct spa_pod *build_camera_enum_format(struct spa_pod_builder *b,
                          ? pref.fps
                          : TDC_PW_CAMERA_DEFAULT_FPS;
 
-    struct spa_rectangle def_size = SPA_RECTANGLE(def_w, def_h);
-    struct spa_rectangle min_size = SPA_RECTANGLE(320, 240);
-    struct spa_rectangle max_size = SPA_RECTANGLE(3840, 2160);
-    struct spa_fraction def_fps = SPA_FRACTION(def_f, 1);
-    struct spa_fraction min_fps = SPA_FRACTION(1, 1);
-    struct spa_fraction max_fps = SPA_FRACTION(60, 1);
+    uint32_t n = 0u;
+    /* Preferred resolution first so PipeWire/WebRTC/GStreamer default to it. */
+    if (n < max_params) {
+        out_params[n++] = add_discrete_enum_format(b, def_w, def_h, def_f);
+    }
+
+    /* Standard discrete webcam resolutions (required by WebRTC PipeWireNode::ParseFormat). */
+    static const struct { uint32_t w; uint32_t h; } std_sizes[] = {
+        { 1920u, 1080u },
+        { 1280u, 720u  },
+        { 960u,  540u  },
+        { 640u,  480u  },
+        { 640u,  360u  },
+    };
+    for (size_t i = 0u; i < sizeof(std_sizes) / sizeof(std_sizes[0]) && n + 1u < max_params; ++i) {
+        if (std_sizes[i].w == def_w && std_sizes[i].h == def_h) {
+            continue;
+        }
+        out_params[n++] = add_discrete_enum_format(b, std_sizes[i].w, std_sizes[i].h, def_f);
+    }
+
+    /* Range fallback pod last for arbitrary custom-resolution PipeWire consumers. */
+    if (n < max_params) {
+        struct spa_rectangle def_size = SPA_RECTANGLE(def_w, def_h);
+        struct spa_rectangle min_size = SPA_RECTANGLE(320, 240);
+        struct spa_rectangle max_size = SPA_RECTANGLE(3840, 2160);
+        struct spa_fraction def_fps = SPA_FRACTION(def_f, 1);
+        struct spa_fraction min_fps = SPA_FRACTION(1, 1);
+        struct spa_fraction max_fps = SPA_FRACTION(60, 1);
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
-    return (const struct spa_pod *)spa_pod_builder_add_object(
-        b,
-        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-        SPA_FORMAT_mediaType,      SPA_POD_Id(SPA_MEDIA_TYPE_video),
-        SPA_FORMAT_mediaSubtype,   SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-        SPA_FORMAT_VIDEO_format,   SPA_POD_CHOICE_ENUM_Id(5,
-                                                          SPA_VIDEO_FORMAT_NV12,
-                                                          SPA_VIDEO_FORMAT_NV12,
-                                                          SPA_VIDEO_FORMAT_I420,
-                                                          SPA_VIDEO_FORMAT_BGRA,
-                                                          SPA_VIDEO_FORMAT_BGRx),
-        SPA_FORMAT_VIDEO_size,     SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
-        SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps));
+        out_params[n++] = (const struct spa_pod *)spa_pod_builder_add_object(
+            b,
+            SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+            SPA_FORMAT_mediaType,      SPA_POD_Id(SPA_MEDIA_TYPE_video),
+            SPA_FORMAT_mediaSubtype,   SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+            SPA_FORMAT_VIDEO_format,   SPA_POD_CHOICE_ENUM_Id(5,
+                                                              SPA_VIDEO_FORMAT_NV12,
+                                                              SPA_VIDEO_FORMAT_NV12,
+                                                              SPA_VIDEO_FORMAT_I420,
+                                                              SPA_VIDEO_FORMAT_BGRA,
+                                                              SPA_VIDEO_FORMAT_BGRx),
+            SPA_FORMAT_VIDEO_size,     SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
+            SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps),
+            SPA_FORMAT_VIDEO_colorMatrix,      SPA_POD_Id(SPA_VIDEO_COLOR_MATRIX_BT709),
+            SPA_FORMAT_VIDEO_transferFunction, SPA_POD_Id(SPA_VIDEO_TRANSFER_BT709),
+            SPA_FORMAT_VIDEO_colorPrimaries,   SPA_POD_Id(SPA_VIDEO_COLOR_PRIMARIES_BT709));
 #pragma GCC diagnostic pop
+    }
+    return n;
 }
 
 bool tdc_pw_camera_init(struct TdcOutputManager *mgr)
@@ -387,6 +531,13 @@ bool tdc_pw_camera_init(struct TdcOutputManager *mgr)
     cam->mgr = mgr;
     cam->node_id = TDC_NODE_ID_INVALID;
     atomic_init(&cam->streaming, false);
+    atomic_init(&cam->neg_seq, 0u);
+    atomic_init(&cam->neg_has_format, 0u);
+    atomic_init(&cam->neg_width, TDC_PW_CAMERA_DEFAULT_W);
+    atomic_init(&cam->neg_height, TDC_PW_CAMERA_DEFAULT_H);
+    atomic_init(&cam->neg_slate_fmt, (uint32_t)TDC_SLATE_FMT_NV12);
+    atomic_init(&cam->neg_fps_num, TDC_PW_CAMERA_DEFAULT_FPS);
+    atomic_init(&cam->neg_fps_den, 1u);
     atomic_init(&cam->published_slot, UINT32_MAX);
     atomic_init(&cam->rt_reading_slot, UINT32_MAX);
     atomic_init(&cam->gate_session_gen, 0u);
@@ -404,6 +555,9 @@ bool tdc_pw_camera_init(struct TdcOutputManager *mgr)
         PW_KEY_NODE_NAME, TDC_PW_CAMERA_NODE_NAME,
         PW_KEY_NODE_DESCRIPTION, TDC_PW_CAMERA_DESC,
         PW_KEY_NODE_NICK, TDC_PW_CAMERA_DESC,
+        PW_KEY_NODE_PAUSE_ON_IDLE, "false",
+        PW_KEY_OBJECT_PATH, "tuxdroid:camera",
+        PW_KEY_PRIORITY_SESSION, "900",
         "node.virtual", "true",
         NULL);
     if (props == NULL) {
@@ -433,10 +587,10 @@ bool tdc_pw_camera_init(struct TdcOutputManager *mgr)
 
     pw_stream_add_listener(cam->stream, &cam->stream_listener, &g_camera_events, cam);
 
-    uint8_t buffer[1024];
+    uint8_t buffer[4096];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
-    const struct spa_pod *params[1];
-    params[0] = build_camera_enum_format(&b, mgr->cfg.preferred_video);
+    const struct spa_pod *params[8];
+    uint32_t n_params = build_camera_enum_formats(&b, mgr->cfg.preferred_video, params, 8u);
 
     int res = pw_stream_connect(
         cam->stream,
@@ -444,7 +598,7 @@ bool tdc_pw_camera_init(struct TdcOutputManager *mgr)
         PW_ID_ANY,
         (enum pw_stream_flags)(PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_MAP_BUFFERS),
         params,
-        1u);
+        n_params);
     if (res < 0) {
         pw_loop_destroy_source(l, cam->frame_event);
         cam->frame_event = NULL;
@@ -461,6 +615,7 @@ void tdc_pw_camera_destroy(struct TdcOutputManager *mgr)
 {
     TdcPwCamera *cam = &mgr->camera;
     atomic_store_explicit(&cam->streaming, false, memory_order_release);
+    camera_publish_neg_format(cam, false);
     if (cam->frame_event != NULL && mgr->loop != NULL) {
         pw_loop_destroy_source(pw_thread_loop_get_loop(mgr->loop), cam->frame_event);
         cam->frame_event = NULL;

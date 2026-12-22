@@ -149,7 +149,7 @@ TdcError tdc_v4l2_probe_inventory(TdcV4l2Inventory *out_inventory)
     out_inventory->suggested_video_nr = (max_video_nr < 10u) ? 10u : (max_video_nr + 1u);
     (void)snprintf(out_inventory->suggested_modprobe,
                    sizeof(out_inventory->suggested_modprobe),
-                   "sudo modprobe v4l2loopback devices=1 video_nr=%u card_label=\"TuxDroid Camera\" exclusive_caps=1",
+                   "sudo modprobe v4l2loopback devices=1 video_nr=%u card_label=\"TuxDroid Camera\" exclusive_caps=1 max_buffers=2",
                    out_inventory->suggested_video_nr);
     return TDC_OK;
 }
